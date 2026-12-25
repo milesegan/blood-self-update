@@ -19,3 +19,39 @@ test "verified extraction" {
     z.put(path, "hello", .Deflated)?
     assert extract("app.zip", z.to_bytes(), path, 65536)? == std.bytes.of_str("hello")
 }
+
+test "BSD checksum filename includes delimiter" {
+    let digest = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert checksum_from_sums("SHA256 (app) = linux) = $digest", "app) = linux")? == "sha256:$digest"
+}
+
+test "GNU binary marker precedes the entire path" {
+    let digest = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert (try checksum_from_sums("$digest  dist/*app", "app")) is .Err(.ChecksumMissing)
+    assert checksum_from_sums("$digest *dist/app", "app")? == "sha256:$digest"
+}
+
+test "refuse duplicate TAR members and selected links" {
+    let bytes: Vec<u8> = []
+    let writer = tar.Writer.new()
+    writer.write_entry(tar.Header { path: "app", size: 1 }, "a", mut bytes)?
+    writer.write_entry(tar.Header { path: "app", size: 1 }, "b", mut bytes)?
+    writer.write_entry(tar.Header { path: "link", kind: .Symlink, link: "app" }, "", mut bytes)?
+    writer.finish(mut bytes)?
+    assert (try extract("app.tar", bytes, "app", 65536)) is .Err(.InvalidArchive)
+    assert (try extract("app.tar", bytes, "link", 65536)) is .Err(.InvalidArchive)
+}
+
+test "refuse ZIP symlink and excess decompression" {
+    let original = zip.Archive.new()
+    original.put("app", "target", .Stored)?
+    let entries = zip.Archive.into_entries(move original)
+    let member = entries.pop()?
+    member.external_attrs = 41471 << 16
+    member.version_made_by = 788
+    let archive = zip.Archive.new()
+    archive.put_entry(move member)?
+    assert (try extract("app.zip", archive.to_bytes(), "app", 65536)) is .Err(.InvalidArchive)
+    let compressed = std.compress.gzip.compress("12345678")
+    assert (try extract("app.gz", compressed, "app", 7)) is .Err(.InvalidArchive)
+}

@@ -24,20 +24,21 @@ pub fn checksum_from_sums(sums: str, filename: str) -> str fails { Error } {
     for line in sums.lines() {
         let s = line.trim().replace("\t", " ")
         if s.is_empty() || s.starts_with("#") { continue }
-        if (s.find(" (") ?? s.len()) < s.len() {
-            let open = s.find(" (") ?? 0
-            let marker = s.find_from(") = ", open + 2) ?? s.len()
-            if marker < s.len() {
+        let i = s.find(" ") catch { NotFound {} => continue }
+        let open = s.find(" (") ?? s.len()
+        if open == i && !std.enc.is_lower_hex(std.text.ascii_lower_str(s[0..open].clone())) {
+            let marker = s.rfind(") = ") ?? 0
+            if marker >= open + 2 {
                 let names = s[open + 2..marker].clone().replace("\\", "/").split("/")
                 if names[names.len() - 1] == filename { return tagged(s[marker + 4..s.len()].trim())? }
                 continue
             }
         }
-        let i = s.find(" ") catch { NotFound {} => continue }
         let path = s[i..s.len()].trim().replace("\\", "/")
-        let parts = path.split("/")
+        let start: u64 = if path.starts_with("*") { 1 } else { 0 }
+        let parts = path[start..path.len()].clone().split("/")
         let leaf = parts[parts.len() - 1]
-        if leaf == filename || leaf == "*$filename" { return tagged(s[0..i])? }
+        if leaf == filename { return tagged(s[0..i])? }
     }
     fail .ChecksumMissing
 }

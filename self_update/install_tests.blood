@@ -45,3 +45,21 @@ test "non-executable replacement clears execute permissions" {
         assert (std.sys.Fs.stat(path)?.mode & 73) == 0
     }
 }
+
+test "install refuses an existing symlink destination" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let target = temp.join("target")?
+        let link = temp.join("link")?
+        std.sys.write_text(target, "old")?
+        std.sys.Fs.symlink(target, link)?
+        let refused = try {
+            install_file(link, "new", true)?
+            false
+        } catch { Error.UnsafeName => true, e => fail e }
+        assert refused
+        assert std.sys.Fs.read_link(link)? == target
+        assert std.sys.Fs.read_text(target)? == "old"
+    }
+}

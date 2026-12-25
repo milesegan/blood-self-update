@@ -86,7 +86,12 @@ priv fn confirm(config: Config, release: Release, asset: ReleaseAsset) needs { s
     if !config.no_confirm {
         std.sys.Stdio.write_out("Install update? [y/N] ")?
         let input = std.bytes.Bytes.new()
-        let _ = std.sys.Stdio.read_in(mut input)?
+        // A partial read of "y" is not yet an affirmative answer.
+        loop {
+            if std.sys.Stdio.read_in_max(mut input, 1)? == 0 { break }
+            if input.view_of()[input.len() - 1] == 10 { break }
+            if input.len() > 64 { fail .Declined }
+        }
         let answer = input.to_str() catch { _ => fail .Declined }
         let lower = std.text.ascii_lower_str(answer.trim())
         if lower != "y" && lower != "yes" { fail .Declined }

@@ -40,3 +40,11 @@ test "target and identifier fallback order" {
     assert (r.asset_for("arm", "app") ?? empty).download_url == "1"
     assert r.asset_for("arm", "") is .None
 }
+
+test "stable selection excludes both semver and forge prereleases" {
+    let query = Selection { current_version: "1.0.0", target: "linux", include_prereleases: false }
+    let releases: Vec<Release> = [Release { version: "1.1.0-beta" }, Release { version: "1.2.0", prerelease: true }]
+    assert choose_latest_release(releases, query)? is .None
+    releases.push(Release { version: "1.0.1" })
+    assert (choose_latest_release(releases, query)? ?? Release { version: "" }).version == "1.0.1"
+}

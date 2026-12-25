@@ -202,7 +202,7 @@ test "prompt rejects EOF and no before downloading and accepts yes" {
             selection: Selection { current_version: "1.0.0", target: "linux" }
         }
         provide { std.sys.Stdio.Capture, Interactive(false) } {
-            for answer in ["", "no\n"] {
+            for answer in ["", "no\n", "yesterday\n"] {
                 std.sys.Stdio.Capture.feed_text(answer)
                 let denied = try {
                     let _ = update(config)?
@@ -277,5 +277,51 @@ test "native token rejects header injection" {
     let env = std.sys.EnvMap.from([("SELF_UPDATE_TOKEN", "token\r\nExtra: value")])?
     provide { std.sys.Env.Fixed(move env) } {
         assert (try request("https://host/path", true, 64, "https://host")) is .Err(.InvalidConfig)
+    }
+}
+
+priv fn first_page(link: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.append("Link", link)?
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Target("/repos/a/b/releases?per_page=100&page=1"), 200, move headers, std.bytes.of_str("[]")))
+}
+
+test "forge follows same-origin cursor and rejects foreign links" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Clock.Fixed, http.Client.Stub(.empty()), Native("") } {
+        first_page(r#"<https://api.github.com/prev>; rel="prev", <?after=abc%2Fdef&limit=5>; rel="next""#)?
+        http.ClientStubCtrl.on(.Get, .Target("/repos/a/b/releases?after=abc%2Fdef&limit=5"), 200, r#"[{"tag_name":"v1.0.1","assets":[]}]"#)
+        assert list_releases(github("a", "b"))?.len() == 1
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        first_page("<https://other.example/list>; rel=next")?
+        assert (try list_releases(github("a", "b"))) is .Err(.InvalidResponse)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "redirected manifest uses final directory" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Clock.Fixed, http.Client.Stub(.empty()), Native("") } {
+        redirect("/old", "https://cdn.example/new/list.json")?
+        http.ClientStubCtrl.on_get("/new/list.json", 200, r#"{"schema":1,"releases":[{"version":"1.0.0","assets":[{"name":"tool","url":"tool"}]}]}"#)
+        let releases = list_releases(manifest("https://example.org/old"))?
+        assert releases[0].assets[0].download_url == "https://cdn.example/new/tool"
+    }
+}
+
+test "redirected listing uses final path but pins configured origin" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Clock.Fixed, http.Client.Stub(.empty()), Native("") } {
+        for host in ["api.github.com", "other.example"] {
+            http.ClientStubCtrl.clear_routes()
+            redirect("/repos/a/b/releases", "https://$host/new/releases")?
+            let headers = http.ClientHeaders.new()
+            headers.append("Link", "<?cursor=2>; rel=next")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Target("/new/releases"), 200, move headers, std.bytes.of_str("[]")))
+            http.ClientStubCtrl.on(.Get, .Target("/new/releases?cursor=2"), 200, r#"[{"tag_name":"v1.0.1","assets":[]}]"#)
+            if host == "api.github.com" {
+                assert list_releases(github("a", "b"))?.len() == 1
+            } else {
+                assert (try list_releases(github("a", "b"))) is .Err(.InvalidResponse)
+            }
+        }
     }
 }

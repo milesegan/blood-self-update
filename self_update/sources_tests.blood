@@ -29,3 +29,30 @@ test "relative URL with embedded scheme" {
     let url = resolve_url("https://host/releases/index.json", "app?redirect=https://cdn.example/file")
     assert url == "https://host/releases/app?redirect=https://cdn.example/file"
 }
+
+test "bucket rejects incomplete and mismatched XML" {
+    let source = s3("https://bucket.example", "")
+    for xml_body in [
+        "<ListBucketResult><Contents><Key>app-v2.0.0-linux</Key>",
+        "<ListBucketResult><Contents></Key></ListBucketResult>",
+        "<ListBucketResult/><ListBucketResult/>",
+        "<Other><ListBucketResult/></Other>"
+    ] {
+        assert (try parse_page(source, xml_body)) is .Err(.InvalidResponse)
+    }
+}
+
+test "bucket recognizes rightmost version and only content keys" {
+    let source = s3("https://bucket.example", "")
+    let page = parse_page(source, "<ListBucketResult><Contents><Key>tool-1.0.0-cli-v2.0.0-linux</Key></Contents><Contents><Key>app-v1.0.0-</Key></Contents><Key>app-v4.0.0-linux</Key></ListBucketResult>")?
+    assert page.releases[0].name == "tool-1.0.0-cli"
+    assert page.releases[0].version == "2.0.0"
+    assert page.releases.len() == 1
+}
+
+test "S3 declaration namespaces CDATA and missing continuation" {
+    let source = s3("https://bucket.example", "")
+    let page = parse_page(source, r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Contents><Key><![CDATA[tool-v1.2.3-linux]]></Key></Contents></ListBucketResult>"#)?
+    assert page.releases.len() == 1 && page.releases[0].version == "1.2.3"
+    assert (try parse_page(source, "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>")) is .Err(.InvalidResponse)
+}

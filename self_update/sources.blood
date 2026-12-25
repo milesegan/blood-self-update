@@ -145,7 +145,9 @@ priv fn bucket_asset(source: Source, key: str, mut page: Page) {
     let name = path[path.len() - 1].clone()
     let parts = name.split("-")
     if parts.len() < 3 { return }
-    for i in 1..(parts.len() - 1) {
+    for offset in 2..parts.len() {
+        let i = parts.len() - offset
+        if i == parts.len() - 2 && parts[i + 1].is_empty() { continue }
         let part = parts[i]
         let v = if part.starts_with("v") || part.starts_with("V") { part[1..part.len()].clone() } else { part.clone() }
         let parsed = semver.Version.parse(v) catch { semver.Error { .. } => continue }
@@ -154,6 +156,7 @@ priv fn bucket_asset(source: Source, key: str, mut page: Page) {
         std.enc.push_percent(mut escaped, key, .Path)
         let asset = ReleaseAsset { name: name.clone(), download_url: "${source.url}/$escaped" }
         let app = std.text.join(parts.slice(0, i), "-")
+        if app.is_empty() { continue }
         page.releases.push(Release { name: app, version: v, assets: [asset] })
         return
     }
@@ -164,23 +167,57 @@ priv fn bucket_page(source: Source, data: [u8]) -> Page fails { Error } {
     scanner.push(data)
     scanner.finish()
     let page = Page {}
+    let stack: Vec<str> = []
+    let contents = false
     let field = ""
+    let value = ""
     let truncated = false
     let root = false
     loop {
         let step = scanner.next() catch { _ => fail .InvalidResponse }
-        let .Token(t) = step else { break }
-        let buf_bytes = scanner.buffer()
-        if t.kind == .StartTag {
-            field = std.text.from_utf8_slice(t.local(buf_bytes)) catch { _ => fail .InvalidResponse }
-            if field == "ListBucketResult" { root = true }
-        } else if t.kind == .Text {
-            let value = xml.decode(t.content(buf_bytes))
+        if step is .Eof { break }
+        let .Token(t) = step else { fail .InvalidResponse }
+        let bytes = scanner.buffer()
+        if t.kind == .Text || t.kind == .Cdata {
+            let text = if t.kind == .Text { xml.decode(t.content(bytes)) } else {
+                std.text.from_utf8_slice(t.content(bytes)) catch { _ => fail .InvalidResponse }
+            }
+            if stack.is_empty() && !text.trim().is_empty() { fail .InvalidResponse }
+            if !field.is_empty() { value.push(text) }
+            continue
+        }
+        if t.kind == .Comment || t.kind == .Pi { continue }
+        let tag = std.text.from_utf8_slice(t.qualified(bytes)) catch { _ => fail .InvalidResponse }
+        if t.kind == .EndTag {
+            let expected = stack.pop() catch { _ => fail .InvalidResponse }
+            if tag != expected { fail .InvalidResponse }
             if field == "Key" { bucket_asset(source, value, mut page) }
             if field == "NextContinuationToken" { page.continuation = value.clone() }
-            if field == "IsTruncated" { truncated = value == "true" }
-        } else { field = "" }
+            if field == "IsTruncated" {
+                let flag = value.trim()
+                if flag != "true" && flag != "false" { fail .InvalidResponse }
+                truncated = flag == "true"
+            }
+            field = ""
+            value = ""
+            if stack.len() == 1 { contents = false }
+            continue
+        }
+        if !field.is_empty() || stack.len() >= 128 || t.kind == .Declaration { fail .InvalidResponse }
+        let local = std.text.from_utf8_slice(t.local(bytes)) catch { _ => fail .InvalidResponse }
+        if stack.is_empty() {
+            if root || local != "ListBucketResult" { fail .InvalidResponse }
+            root = true
+        }
+        if t.kind == .EmptyTag { continue }
+        if stack.len() == 1 {
+            contents = local == "Contents"
+            if local == "IsTruncated" || local == "NextContinuationToken" { field = local.clone() }
+        } else if stack.len() == 2 && contents && local == "Key" {
+            field = "Key"
+        }
+        stack.push(tag)
     }
-    if !root || (truncated && page.continuation.is_empty()) { fail .InvalidResponse }
+    if !root || !stack.is_empty() || (truncated && page.continuation.is_empty()) { fail .InvalidResponse }
     page
 }

@@ -2,6 +2,9 @@ namespace self_update
 
 pub struct Response {
     pub data: Vec<u8>
+    /// URL after redirects. Custom transports may omit it when unchanged.
+    pub final_url: str = ""
+    pub next_link: str = ""
     pub has_next: Option<bool> = .None
 }
 
@@ -22,6 +25,53 @@ priv fn origin(url: str) -> str fails { Error } {
     url[0..end].clone()
 }
 
+/// Read Link parameters without splitting commas in cursors or quoted titles.
+priv fn next_link(header: str) -> Option<str> {
+    let cursor: u64 = 0
+    while cursor < header.len() {
+        let start = header.find_from("<", cursor) catch { NotFound {} => break }
+        let end = header.find_from(">", start + 1) catch { NotFound {} => break }
+        cursor = end + 1
+        let param = cursor
+        let quoted = false
+        let escaped = false
+        while cursor <= header.len() {
+            let c: u8 = if cursor == header.len() { 44 } else { header.byte(cursor) }
+            if escaped { escaped = false }
+            else if quoted && c == 92 { escaped = true }
+            else if c == 34 { quoted = !quoted }
+            else if !quoted && (c == 59 || c == 44) {
+                let part = header[param..cursor].trim()
+                if part.contains("=") {
+                    let pair = part.split("=")
+                    if pair.len() == 2 && std.text.ascii_lower_str(pair[0].trim()) == "rel" {
+                        let rel = std.text.ascii_lower_str(pair[1].trim())
+                        if rel == "next" || (rel.starts_with("\"") && rel.ends_with("\"") && rel.len() >= 2 &&
+                            rel[1..rel.len() - 1].clone().split(" ").contains("next")) {
+                            return .Some(header[start + 1..end].clone())
+                        }
+                    }
+                }
+                param = cursor + 1
+                if c == 44 {
+                    cursor += 1
+                    break
+                }
+            }
+            cursor += 1
+        }
+    }
+    .None
+}
+
+priv fn page_url(source: Source, current: str, link: str) -> str fails { Error } {
+    let configured = http.parse_url(source.url) catch { _ => fail .InvalidResponse }
+    let base = http.parse_url(current) catch { _ => fail .InvalidResponse }
+    let next = http.resolve_location(base, link) catch { _ => fail .InvalidResponse }
+    if !(next.scheme is .Https) || !http.same_origin(configured, next) { fail .InvalidResponse }
+    http.url_text(next)
+}
+
 priv fn response(move reply: http.ClientResponse) -> Response fails { Error } {
     let remaining = reply.header("x-ratelimit-remaining") ?? ""
     let retry = reply.header("retry-after") ?? ""
@@ -30,15 +80,18 @@ priv fn response(move reply: http.ClientResponse) -> Response fails { Error } {
     }
     if reply.status != 200 { fail .Http(reply.status.to_u64()) }
     let next: Option<bool> = .None
+    let target = ""
     for link in reply.headers.get_all("link") {
         if link.is_empty() { continue }
-        if link.contains("rel=\"next\"") || link.contains("rel=next") {
+        if next_link(link) is .Some(location) {
+            if location.is_empty() { fail .InvalidResponse }
+            target = location
             next = .Some(true)
             break
         }
         next = .Some(false)
     }
-    Response { data: reply.body, has_next: next }
+    Response { data: reply.body, final_url: reply.url, has_next: next, next_link: target }
 }
 
 priv fn request(url: str, binary: bool, limit: u64, auth_origin: str) -> http.ClientRequest
@@ -96,6 +149,7 @@ pub fn list_releases(source: Source) -> Vec<Release> needs { Http } fails { Erro
     let result: Vec<Release> = []
     let groups: Map<str, u64> = Map.new()
     let token = ""
+    let linked = ""
     let bucket = source.backend == .S3
     let limit: u64 = 16777216
     let page_size: u64 = if source.backend == .Gitea { 50 } else { 100 }
@@ -106,6 +160,8 @@ pub fn list_releases(source: Source) -> Vec<Release> needs { Http } fails { Erro
             url.push(sep)
             url.push("list-type=2&prefix=${encode(source.key_prefix)}")
             if !token.is_empty() { url.push("&continuation-token=${encode(token)}") }
+        } else if !linked.is_empty() {
+            url = linked.clone()
         } else if source.backend != .Manifest {
             let key = if source.backend == .Gitea { "limit" } else { "per_page" }
             url.push("${sep}$key=$page_size&page=${index + 1}")
@@ -113,7 +169,11 @@ pub fn list_releases(source: Source) -> Vec<Release> needs { Http } fails { Erro
         let reply = Http.get(url, false, limit)?
         let data = reply.data
         if data.len() > limit { fail .TooLarge }
-        let page = parse_page(source, data)?
+        let effective = source.clone()
+        if !bucket {
+            effective.url = if reply.final_url.is_empty() { url.clone() } else { reply.final_url.clone() }
+        }
+        let page = parse_page(effective, data)?
         for release in page.releases {
             if bucket {
                 let key = "${release.name}/${release.version}"
@@ -126,6 +186,11 @@ pub fn list_releases(source: Source) -> Vec<Release> needs { Http } fails { Erro
             result.push(release.clone())
         }
         token = page.continuation.clone()
+        if !bucket && source.backend != .Manifest && !reply.next_link.is_empty() {
+            linked = page_url(source, effective.url, reply.next_link)?
+            continue
+        }
+        linked = ""
         if source.backend == .Manifest || (bucket && token.is_empty()) || (!bucket && !(reply.has_next ?? (page.count >= page_size))) {
             return result
         }
