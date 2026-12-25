@@ -1,39 +1,42 @@
 # self_update for Blood
 
-A synchronous Blood port of [self_update 1.4.0](https://docs.rs/self_update/1.4.0/self_update/).
-It discovers releases, compares SemVer versions, verifies an artifact and replaces a
-POSIX executable. Built with Blood 0.0.23. The native transport uses Blood's
-`http.ClientFetch`, `tls` and `tls.io` with system trust roots. No external HTTP
-program, Rust runtime or Cargo installation is required.
+Lets a Blood program find, verify and install its own updates. It can replace
 
-**Blood TLS and cryptography are pre-alpha and unaudited. Do not use this in production.**
+- a single executable on macOS or Linux, or
+- a whole macOS app bundle, checked and then exchanged in one step.
 
-## Try it
+Releases can come from GitHub, GitLab, Gitea, Gitee, an S3 bucket or a JSON manifest. Archives
+can be required to carry a publisher signature. Every call blocks until it finishes, so run
+updates in a background task if your program has a UI.
 
-```sh
-blood pkg fetch
-blood test
-blood run demo.main
-```
+HTTP and TLS come from Blood's own packages, so no external HTTP program is needed. Built with
+Blood 0.0.23. The release discovery and single-file installation started as a port of the Rust
+crate [self_update 1.4.0](https://docs.rs/self_update/1.4.0/self_update/).
 
-The example lists public GitHub releases without installing anything. Tests are offline.
-The library lives in `self_update/`. To use it from a sibling workspace member,
-include both members and copy the transitive grants from `workspace.blood`.
-Add the following dependencies and run `blood pkg lock`.
+**Blood's TLS and cryptography are pre-alpha and unaudited, and so is the signature check here.
+Do not rely on them alone. For a macOS app, also check the new bundle with `codesign`.**
+
+## Add it to a project
 
 ```blood
 Dep {
     name: "self_update"
-    source: .Path { path: "../self_update" }
+    source: .Git {
+        url: "https://github.com/milesegan/blood-self-update.git"
+        rev: "<commit>"
+        path: "self_update"
+    }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     allow_ffi: true
 }
 Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
-From another repository, use a `.Git` source with `path: "self_update"`. `restart` calls
-`execve`, which needs `allow_ffi`. The capability list follows the upstream HTTP package manifest. The transport
-does not spawn processes or write temporary request files.
+`rev` is a full commit hash. `restart` calls `execve`, which is why `allow_ffi` is needed. Copy
+the `grants` from [workspace.blood](workspace.blood) into your own workspace, then run
+`blood pkg lock`. The package itself starts no other programs.
+
+## Replace an executable
 
 ```blood
 namespace demo
@@ -59,15 +62,62 @@ pub fn main() fails { self_update.Error, std.sys.IoError } {
 }
 ```
 
-Supply the actual running version and a trusted absolute destination in an existing
-directory. Select an explicit target for cross builds or musl. The helper uses the
-host CPU and assumes GNU on Linux. By default the user must confirm. For services set
-`no_confirm: true` and `show_output: false`. An update affects the next launch.
-`restart(path, args)` invokes POSIX exec with inherited environment and prepends
-the program name. `CheckInterval` uses a caller-chosen timestamp file. Call
-`should_check` before checking and `record_check` after a successful check.
+Supply the actual running version and a trusted absolute destination in an existing directory.
+`get_target` uses the host CPU and assumes GNU on Linux, so set `target` yourself for cross
+builds or musl. By default the user must confirm. For services set `no_confirm: true` and
+`show_output: false`.
 
-## Selection and verification
+The update takes effect at the next launch. `restart(path, args)` replaces the running process
+through POSIX exec, keeps the environment and prepends the program name. To limit how often you
+check, `CheckInterval` keeps a timestamp in a file you choose: call `should_check` before
+checking and `record_check` after a successful check.
+
+## Replace a macOS app
+
+Replacing only the executable inside an app breaks its code signature, so replace the bundle:
+
+```blood
+namespace demo.bundle
+
+/// Installs `release` over the app that `executable` runs from. False when it can't.
+pub fn install(config: self_update.Config, release: self_update.Release, executable: str) -> bool
+    needs { self_update.Http, std.sys.Fs, std.sys.Process } fails { self_update.Error, std.sys.IoError } {
+    let .Some(app) = self_update.enclosing_app(executable) else { return false }
+    if !self_update.can_replace(app) { return false }
+    let asset = self_update.selected_asset(release, config.selection)?
+    let data = self_update.verified_download(config, release, asset)?
+    let staged = self_update.stage_bundle(app, asset.name, data, "Demo.app", config.max_unpacked_size)?
+    if !signed_by_us(staged.path()) {
+        self_update.StagedBundle.discard(move staged)
+        fail self_update.Error.VerificationFailed
+    }
+    self_update.StagedBundle.commit(move staged)?
+    true
+}
+
+fn signed_by_us(app: str) -> bool needs { std.sys.Process } {
+    let team = "anchor apple generic and certificate leaf[subject.OU] = \"TEAMID\""
+    let command = std.sys.Command {
+        program: "/usr/bin/codesign"
+        args: ["--verify", "--deep", "--strict", "-R=$team", app.clone()]
+        cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 120_000_000_000
+    }
+    let result = std.sys.Process.run_status(command) catch { std.sys.IoError { .. } => return false }
+    result.status == .Code(0)
+}
+```
+
+- The archive must be a `.tar.gz` or `.tgz`. `"Demo.app"` is the bundle's path inside it.
+- `enclosing_app` finds the bundle around an executable. `can_replace` tells whether the folder
+  holding it is writable, which is false on a read-only disk image.
+- `stage_bundle` unpacks beside the installed app and refuses links, so it can't install a
+  bundle whose frameworks contain symlinks.
+- `commit` exchanges the two bundles in one step and removes the old one. If it fails, for
+  example because another user owns the app, the installed app stays as it was.
+- To restart, start the new bundle with `/usr/bin/open -n` and exit. `restart` needs the
+  executable's path, which can change between versions.
+
+## Find releases
 
 - Use `github(owner, repo)`, `gitlab(project)`, `gitea(server, owner, repo)`,
   `gitee(owner, repo)`, `s3(bucket_url, key_prefix)` or `manifest(url)`.
@@ -75,16 +125,20 @@ the program name. `CheckInterval` uses a caller-chosen timestamp file. Call
   like `dist/demo-v1.2.3-aarch64-apple-darwin.zip`. Manifest schema 1 uses
   `{"schema":1,"releases":[{"version":"1.2.3","assets":[{"name":"demo-linux","url":"demo-linux"}]}]}`.
   Forge URLs can be overridden with a full release list endpoint. Set `tag_prefix`
-  for monorepos. Listings use Link metadata with a page-size fallback or S3 continuation tokens, with a 32-page
-  default cap and a 16 MiB limit per page.
+  for monorepos. Listings use Link metadata with a page-size fallback or S3 continuation
+  tokens, with a 32-page default cap and a 16 MiB limit per page.
 - `list_releases` returns source order. `check` returns an optional release without
   downloading it. `choose_latest_release` accepts custom releases. The default prefers
   the newest compatible version, then falls back to the newest upgrade. Use
   `.Latest` to ignore compatibility, `include_prereleases: false` for stable releases,
   or `target_version` to force a listed version, including a downgrade.
-- Set `asset_name` for an exact match. Automatic matching skips common checksum and signature suffixes and tries the target substring, then architecture and OS. An optional
+- Set `asset_name` for an exact match. Automatic matching skips common checksum and
+  signature suffixes and tries the target substring, then architecture and OS. An optional
   `identifier` must match and is also the final fallback on its own. Inspect
   `selected_asset` before deployment, especially for mixed-platform releases.
+
+## Connect
+
 - Provide one `http.ClientFetch` around the update sequence as shown above to
   reuse parsed trust roots across requests. `Native` adapts the provided
   `http.Client` to the updater's `Http` service.
@@ -97,40 +151,53 @@ the program name. `CheckInterval` uses a caller-chosen timestamp file. Call
   `SELF_UPDATE_TOKEN`. The origin match is exact, including port, with no trailing
   slash. Cross-origin redirects drop authorization. Treat endpoints and metadata
   as trusted input.
-- `verified_download` checks any supplied asset digest. Set `require_digest` to
-  reject missing metadata, `checksum` to pin a trusted `sha256:hex` or `sha512:hex`,
-  `sums_asset` for a matching sums file, `verify_archive` for downloaded bytes, or `verify` for extracted bytes.
-  Without these settings an asset with no digest is accepted. A checksum from the same
-  server cannot authenticate a publisher. Blood's pre-alpha crypto is unaudited.
+
+## Verify downloads
+
+- `verified_download` checks any supplied asset digest. Set `require_digest` to reject missing
+  metadata, `checksum` to pin a trusted `sha256:hex` or `sha512:hex`, `sums_asset` for a
+  matching sums file, or `verify_archive` for your own check of the downloaded bytes. `update`
+  also calls `verify` with the extracted bytes.
+- Without these settings an asset with no digest is accepted. A checksum from the same server
+  can't prove who published a file. A signature can.
 - Set `verifying_keys` to require a publisher signature from
-  [zipsign](https://github.com/Kijewski/zipsign) on a `.tar.gz` asset. Decode a base64 key
-  with `verifying_key`. The signature covers the archive's filename but not the release that
-  lists it. Assets whose name lacks the exact release version are therefore refused, which
-  stops an old signed archive from passing as a new release. Keep the platform in the name
-  too. Verification uses this package's own Ed25519ph code on top of `std.crypto.sha512`, and
-  is as unaudited as the rest of Blood's cryptography.
-- For a macOS app, replace the whole bundle: `verified_download`, then
-  `stage_bundle(destination, asset.name, data, "Demo.app", limit)`. Inspect
-  `StagedBundle.path()`, for example with `codesign`, then `commit` or `discard`. `commit`
-  exchanges both trees in one step. `enclosing_app` finds the running app's bundle from its
-  executable path, and `can_replace` tells whether its folder is writable. `commit` can still
-  fail when another user owns the bundle, which leaves it in place. Links inside a bundle are
-  refused.
-- Downloads and extraction use memory, with defaults of 128 MiB downloaded and
-  512 MiB unpacked. Plain files, gzip, XZ, TAR, TGZ, TXZ and ZIP are supported.
-  Set `member` to an exact archive path such as
-  `{{ bin }}-{{ version }}-{{ target }}/{{ bin }}`. Plain payloads ignore this path.
-  Use `install_file` for a single atomic rename. For a dedicated bundle directory,
-  `install_tree` stages explicit, distinct regular-file mappings and exchanges the **whole tree**.
-  Any existing unmapped files disappear. Existing trees need atomic directory exchange
-  support. Use only trusted destinations and parents.
+  [zipsign](https://github.com/Kijewski/zipsign) on a `.tar.gz` asset. `verifying_key` decodes a
+  base64 key. `verify_zipsign_tar` runs the same check on bytes you already have.
+- The signature covers the archive's filename but not the release that lists it. Assets whose
+  name lacks the exact release version are therefore refused, which stops an old signed archive
+  from passing as a new release. Keep the platform in the name too.
 
-## Port boundaries
+## Unpack and install
 
-This uses Blood records, services and typed failures. It does not reproduce Cargo macros,
-Rust async/client feature flags, progress bars, AWS signing, zipsign for `.zip`,
-arbitrary symlink restoration, Windows self-replacement or platform code signing.
-Supply custom transport or verification where needed. `install_tree` needs explicit mappings.
-Test releases and backups in a disposable directory before deploying.
+- Downloads are held in memory, with defaults of 128 MiB downloaded and 512 MiB unpacked.
+  `stage_bundle` unpacks to disk in pieces. Everything else unpacks in memory.
+- `update` and `extract` read plain files, gzip, XZ, TAR, TGZ, TXZ and ZIP. Set `member` to an
+  exact archive path such as `{{ bin }}-{{ version }}-{{ target }}/{{ bin }}`. Plain payloads
+  ignore this path.
+- `install_file` replaces a single file with an atomic rename.
+- `install_tree` replaces a dedicated directory with the regular files you list. It exchanges
+  the **whole tree**, so existing files you don't list disappear.
+- Replacing an existing directory needs a filesystem that can exchange two directories. Use
+  only trusted destinations and parents, and try releases in a disposable directory first.
+
+## Not included
+
+Windows self-replacement, code signing, zipsign for `.zip`, symlinks in archives, progress
+reporting and signed AWS requests. Of the Rust crate's API, the Cargo macros and async client
+are also left out.
+
+## Work on it
+
+```sh
+blood pkg fetch
+blood check
+blood test
+blood lint
+blood run demo.main
+```
+
+The tests are offline. `demo.main` lists a public project's GitHub releases without installing
+anything. The library is in `self_update/`. [AGENTS.md](AGENTS.md) describes the layout and the
+rules that keep updates safe.
 
 MIT. Upstream attribution is retained in LICENSE.
