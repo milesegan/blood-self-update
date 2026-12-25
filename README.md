@@ -104,15 +104,18 @@ the program name. `CheckInterval` uses a caller-chosen timestamp file. Call
   server cannot authenticate a publisher. Blood's pre-alpha crypto is unaudited.
 - Set `verifying_keys` to require a publisher signature from
   [zipsign](https://github.com/Kijewski/zipsign) on a `.tar.gz` asset. Decode a base64 key
-  with `verifying_key`. The signature covers the archive's filename, so keep the version and
-  platform in the published name. Verification uses this package's own Ed25519ph code on
-  top of `std.crypto.sha512`, and is as unaudited as the rest of Blood's cryptography.
+  with `verifying_key`. The signature covers the archive's filename but not the release that
+  lists it. Assets whose name lacks the exact release version are therefore refused, which
+  stops an old signed archive from passing as a new release. Keep the platform in the name
+  too. Verification uses this package's own Ed25519ph code on top of `std.crypto.sha512`, and
+  is as unaudited as the rest of Blood's cryptography.
 - For a macOS app, replace the whole bundle: `verified_download`, then
   `stage_bundle(destination, asset.name, data, "Demo.app", limit)`. Inspect
   `StagedBundle.path()`, for example with `codesign`, then `commit` or `discard`. `commit`
   exchanges both trees in one step. `enclosing_app` finds the running app's bundle from its
-  executable path, and `can_replace` tells whether its folder is writable. Links inside a
-  bundle are refused.
+  executable path, and `can_replace` tells whether its folder is writable. `commit` can still
+  fail when another user owns the bundle, which leaves it in place. Links inside a bundle are
+  refused.
 - Downloads and extraction use memory, with defaults of 128 MiB downloaded and
   512 MiB unpacked. Plain files, gzip, XZ, TAR, TGZ, TXZ and ZIP are supported.
   Set `member` to an exact archive path such as

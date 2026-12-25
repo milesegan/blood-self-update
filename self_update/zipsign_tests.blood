@@ -99,3 +99,48 @@ test "damaged or absent signature blocks are missing signatures" {
     }
     assert (try verifying_key("c2hvcnQ=")) is .Err(.InvalidConfig)
 }
+
+// A hijacked release feed: the version is new, the archive is an old one with a valid signature.
+priv layer Replayed: Http {
+    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
+        if binary { return Response { data: signed_archive() } }
+        Response { data: std.bytes.of_str(r#"[{"tag_name":"v9.9.9","assets":[{"name":"demo-1.0.0.tar.gz","url":"https://example.org/demo"}]}]"#) }
+    }
+}
+
+test "an old signed archive can't pass as a newer release" {
+    provide { std.sys.Host, Replayed } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = Config {
+            source: github("org", "repo"), install_path: temp.join("demo")?, bin_name: "demo"
+            selection: Selection { current_version: "2.0.0", target: "demo" }
+            member: "Demo.app/Contents/MacOS/demo", verifying_keys: [verifying_key(SIGNED_KEY)?]
+            show_output: false, no_confirm: true
+        }
+        let result = try {
+            let _ = update(config)?
+            "installed"
+        } catch {
+            std.sys.IoError { kind, .. } => "io $kind"
+            Error.VerificationFailed => "refused"
+            e => "failed $e"
+        }
+        assert result == "refused"
+        // The same archive under the release it was signed for.
+        let release = Release { version: "1.0.0" }
+        let asset = ReleaseAsset { name: SIGNED_NAME, download_url: "https://example.org/demo" }
+        assert verified_download(config, release, asset)? == signed_archive()
+    }
+}
+
+test "asset names must carry the whole version" {
+    assert names_version("demo-1.0.0.tar.gz", "1.0.0")
+    assert names_version("demo-1.0.0-rc.1-aarch64.tar.gz", "1.0.0-rc.1")
+    assert names_version("11.0.0-demo-v1.0.0.tar.gz", "1.0.0")
+    for name in ["demo.tar.gz", "demo-1.0.1.tar.gz", "demo-11.0.0.tar.gz", "demo-1.0.01.tar.gz", "demo-0.1.0.0.tar.gz", ""] {
+        assert !names_version(name, "1.0.0")
+    }
+    assert !names_version("demo-1.0.0.tar.gz", "")
+    assert !names_version("1é1é", "é")
+}

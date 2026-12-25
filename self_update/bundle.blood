@@ -17,16 +17,16 @@ pub fn enclosing_app(executable: str) -> Option<str> {
 }
 
 /// Whether an update could be staged beside `destination` now. Read-only disk images and folders
-/// owned by another user answer false.
+/// this user can't write to answer false. It doesn't check the bundle itself: one that belongs to
+/// another user in a shared folder answers true, and `commit` then fails and leaves it in place.
 pub fn can_replace(destination: str) -> bool needs { std.sys.Fs } {
-    try {
-        let temp = stage(destination)?
-        std.r#test.TempDir.close(move temp)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-        _ => false
-    }
+    let staged: Option<()> = try probe_stage(destination)
+    staged is .Some(_)
+}
+
+priv fn probe_stage(destination: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let temp = stage(destination)?
+    std.r#test.TempDir.close(move temp)?
 }
 
 /// A complete bundle on the same volume as the one it will replace. `commit` or `discard` it.

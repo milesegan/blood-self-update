@@ -12,7 +12,8 @@ pub struct Config {
     pub checksum: str = ""
     pub sums_asset: str = ""
     pub require_digest: bool = false
-    /// zipsign publisher keys. When set, the asset must be a .tar.gz that one of them signed.
+    /// zipsign publisher keys. When set, the asset must be a .tar.gz that one of them signed, and
+    /// its name must contain the release's version.
     pub verifying_keys: Vec<[u8; 32]> = []
     pub verify_archive: Option<fn([u8]) -> bool> = .None
     pub verify: Option<fn([u8]) -> bool> = .None
@@ -54,10 +55,29 @@ pub fn selected_asset(release: Release, query: Selection) -> ReleaseAsset fails 
     asset
 }
 
+/// Whether a file name carries `version`, and not just as the tail of a longer number.
+/// A publisher signature covers the name but not the release that lists it. Without this check a
+/// hijacked release feed could offer an old signed archive as a new version.
+priv fn names_version(name: str, version: str) -> bool {
+    if version.is_empty() { return false }
+    let at: u64 = 0
+    loop {
+        let i = name.find_from(version, at) catch { NotFound {} => return false }
+        let end = i + version.len()
+        let joined_before = i > 0 && (name.byte(i - 1) == '.' || is_digit(name.byte(i - 1)))
+        let joined_after = end < name.len() && is_digit(name.byte(end))
+        if !joined_before && !joined_after { return true }
+        at = end
+    }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
 /// Independently enforce each configured source of verification.
 pub fn verified_download(config: Config, release: Release, asset: ReleaseAsset) -> Vec<u8> needs { Http } fails { Error } {
     if asset.name == config.sums_asset { fail .InvalidConfig }
     if config.require_digest && asset.digest.is_empty() { fail .ChecksumMissing }
+    if !config.verifying_keys.is_empty() && !names_version(asset.name, release.version) { fail .VerificationFailed }
     let data = download(asset.download_url, config.max_download_size)?
     if !asset.digest.is_empty() { verify_checksum(data, asset.digest)? }
     if !config.checksum.is_empty() { verify_checksum(data, config.checksum)? }
