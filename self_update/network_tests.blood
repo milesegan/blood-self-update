@@ -14,8 +14,8 @@ test "forge listing" {
     }
 }
 
-test "invalid curl URL fails before launch" {
-    provide { std.sys.Host, Curl("") } {
+test "invalid native URL fails before connecting" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), Native("") } {
         assert (try download("file:///tmp/test", 50)) is .Err(.InvalidConfig)
     }
 }
@@ -80,16 +80,20 @@ test "S3 variants across pages" {
     }
 }
 
-priv fn reply(meta: str) -> Response fails { Error } {
-    response(std.sys.BytesOutput { status: .Code(0), stdout: [], stderr: std.bytes.of_str(meta) }, 100)?
-}
-
 test "HTTP throttling and page metadata" {
-    assert (try reply("403\n0\n\n\n")) is .Err(.RateLimited)
-    assert (try reply("403\n\n\n\n")) is .Err(.Http(403))
-    assert (try reply("429\n\n\n\n")) is .Err(.RateLimited)
-    assert reply("200\n\n\n<url>; rel=\"next\"\n")?.has_next == .Some(true)
-    assert reply("200\n\n\n<url>; rel=\"prev\"\n")?.has_next == .Some(false)
+    let headers = http.ClientHeaders.new()
+    headers.set("X-RateLimit-Remaining", "0")?
+    assert (try response(http.ClientResponse { status: 403, headers: headers })) is .Err(.RateLimited)
+    assert (try response(http.ClientResponse { status: 403 })) is .Err(.Http(403))
+    let retry = http.ClientHeaders.new()
+    retry.set("Retry-After", "60")?
+    assert (try response(http.ClientResponse { status: 403, headers: retry })) is .Err(.RateLimited)
+    assert (try response(http.ClientResponse { status: 429 })) is .Err(.RateLimited)
+    let links = http.ClientHeaders.new()
+    links.append("Link", "<url>; rel=\"prev\"")?
+    assert response(http.ClientResponse { status: 200, headers: links.clone() })?.has_next == .Some(false)
+    links.append("link", "<url>; rel=\"next\"")?
+    assert response(http.ClientResponse { status: 200, headers: links })?.has_next == .Some(true)
 }
 
 priv layer Compressed: Http {
@@ -212,5 +216,66 @@ test "prompt rejects EOF and no before downloading and accepts yes" {
             std.sys.Stdio.Capture.feed_text("Yes\n")
             assert update(config)?.updated && std.sys.Fs.read_text(path)? == "new"
         }
+    }
+}
+
+priv fn redirect(path: str, location: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Location", location)?
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact(path.clone()), 302, move headers, []))
+}
+
+test "native redirects keep binary bytes and strip cross-origin credentials" {
+    let env = std.sys.EnvMap.from([("SELF_UPDATE_TOKEN", "example-token")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        redirect("/start", "/next")?
+        redirect("/next", "https://cdn.example/app?sig=abcd")?
+        let bytes: Vec<u8> = [0, 255, 128, 10]
+        http.ClientStubCtrl.on_bytes(.Get, .Target("/app?sig=abcd"), 200, bytes.clone())
+        let req = request("https://api.example/start", true, 4, "https://api.example")?
+        assert req.timeout == http.ClientTimeout { connect_ms: 0, headers_ms: 0, idle_ms: 0, total_ms: 300_000 }
+        provide { Native("https://api.example") } {
+            assert download("https://api.example/start", 4)? == bytes
+        }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3
+        assert requests[0].headers.get("Authorization") == .Some("Bearer example-token")
+        assert requests[1].headers.contains("Authorization")
+        assert !requests[2].headers.contains("Authorization")
+        assert requests[2].headers.get("Accept") == .Some("application/octet-stream")
+        assert requests[2].headers.get("User-Agent") == .Some("blood-self-update")
+        assert requests[2].max_response_bytes == 4
+        let other = request("https://api.example:8443/asset", true, 4, "https://api.example")?
+        assert !other.headers.contains("Authorization")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "native failures enforce HTTPS, byte and redirect limits" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let url = "https://example.org/data"
+        assert (try request(url, false, 0, "")) is .Err(.InvalidConfig)
+        assert (try request(url, false, 2, "https://example.org")) is .Err(.InvalidConfig)
+        let req = request(url, false, 2, "")?
+        http.ClientStubCtrl.on_get("/data", 200, "too big")
+        assert (try send(req)) is .Err(.TooLarge)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        redirect("/data", "http://example.org/plain")?
+        assert (try send(req)) is .Err(.Transport)
+        assert http.ClientStubCtrl.request_count() == 1
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        redirect("/data", "/data")?
+        assert (try send(req)) is .Err(.Transport)
+        assert http.ClientStubCtrl.request_count() == 9
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "native token rejects header injection" {
+    let env = std.sys.EnvMap.from([("SELF_UPDATE_TOKEN", "token\r\nExtra: value")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert (try request("https://host/path", true, 64, "https://host")) is .Err(.InvalidConfig)
     }
 }

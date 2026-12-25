@@ -2,9 +2,11 @@
 
 A synchronous Blood port of [self_update 1.4.0](https://docs.rs/self_update/1.4.0/self_update/).
 It discovers releases, compares SemVer versions, verifies an artifact and replaces a
-POSIX executable. Built with Blood 0.0.23. The default transport requires curl 8.4+
-on PATH. All parsing, version decisions, checksums, decompression and file operations
-run in Blood. No Rust runtime or Cargo dependency.
+POSIX executable. Built with Blood 0.0.23. The native transport uses Blood's
+`http.ClientFetch`, `tls` and `tls.io` with system trust roots. No external HTTP
+program, Rust runtime or Cargo installation is required.
+
+**Blood TLS and cryptography are pre-alpha and unaudited. Do not use this in production.**
 
 ## Try it
 
@@ -15,15 +17,30 @@ blood run demo.main
 ```
 
 The example lists public GitHub releases without installing anything. Tests are offline.
-The library lives in `self_update/`. To use it from a sibling workspace member, add
-`Dep { name: "self_update", source: .Path { path: "../self_update" } }`
-and run `blood pkg lock`. Include both packages in the workspace.
+The library lives in `self_update/`. To use it from a sibling workspace member,
+include both members and copy the transitive grants from `workspace.blood`.
+Add the following dependencies and run `blood pkg lock`.
+
+```blood
+Dep {
+    name: "self_update"
+    source: .Path { path: "../self_update" }
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+}
+Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+```
+
+The capability list follows the upstream HTTP package manifest. The transport
+does not spawn processes or write temporary request files.
 
 ```blood
 namespace demo
 
 pub fn main() fails { self_update.Error, std.sys.IoError } {
-    provide { std.sys.Host, self_update.Curl("") } {
+    provide {
+        std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
+        self_update.Native("")
+    } {
         let config = self_update.Config {
             source: self_update.github("owner", "project"),
             selection: self_update.Selection {
@@ -66,10 +83,18 @@ the program name. `CheckInterval` uses a caller-chosen timestamp file. Call
 - Set `asset_name` for an exact match. Automatic matching skips common checksum and signature suffixes and tries the target substring, then architecture and OS. An optional
   `identifier` must match and is also the final fallback on its own. Inspect
   `selected_asset` before deployment, especially for mixed-platform releases.
-- The default transport only accepts HTTPS. It honors curl's proxy and CA environment. Each request uses a temporary private curl config, removed on return, to keep signed links out of process arguments.
-  For private releases use `Curl("https://api.github.com")` and set
-  `SELF_UPDATE_TOKEN` for that exact origin. A custom `Http` layer can supply other
-  credentials or a different client. Treat endpoints and metadata as trusted input.
+- Provide one `http.ClientFetch` around the update sequence as shown above to
+  reuse parsed trust roots across requests. `Native` adapts the provided
+  `http.Client` to the updater's `Http` service.
+- Use `Native("")` for anonymous HTTPS requests. The client connects directly
+  over public IPv4 using HTTP/1.1 and TLS 1.3. It follows up to eight HTTPS
+  redirects with a shared five-minute budget. It does not read proxy settings
+  or custom CA file settings from an external HTTP program. Use a custom `Http`
+  layer if you require a proxy, private IPs or a different trust policy.
+- For private releases use `Native("https://api.github.com")` and set
+  `SELF_UPDATE_TOKEN`. The origin match is exact, including port, with no trailing
+  slash. Cross-origin redirects drop authorization. Treat endpoints and metadata
+  as trusted input.
 - `verified_download` checks any supplied asset digest. Set `require_digest` to
   reject missing metadata, `checksum` to pin a trusted `sha256:hex` or `sha512:hex`,
   `sums_asset` for a matching sums file, `verify_archive` for downloaded bytes, or `verify` for extracted bytes.
