@@ -1,0 +1,103 @@
+namespace self_update
+
+priv fn bundle_archive(entries: Vec<(tar.Header, str)>) -> Vec<u8> fails { tar.Error } {
+    let bytes: Vec<u8> = []
+    let writer = tar.Writer.new()
+    for (header, body) in entries { writer.write_entry(header, std.bytes.of_str(body), mut bytes)? }
+    writer.finish(mut bytes)?
+    std.compress.gzip.compress(bytes)
+}
+
+priv fn bundle_file(path: str, body: str, mode: u32) -> (tar.Header, str) {
+    (tar.Header { path: path.clone(), size: body.len(), mode: mode }, body.clone())
+}
+
+priv fn text_or_error(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => "unreadable: $kind"
+        std.Malformed { .. } => "not UTF-8"
+    }
+}
+
+test "find the app around an executable" {
+    assert enclosing_app("/Applications/My App.app/Contents/MacOS/My App") == .Some("/Applications/My App.app")
+    assert enclosing_app("/My.app/Contents/MacOS/x") == .Some("/My.app")
+    for path in ["/usr/bin/tool", "My.app/Contents/MacOS/x", "/a/.app/Contents/MacOS/x", "/My.app/Contents/Helpers/x", "/Contents/MacOS/x"] {
+        assert enclosing_app(path) is .None
+    }
+}
+
+test "a signed bundle is staged, then replaces the whole tree on commit" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = temp.join("Installed.app")?
+        std.sys.Fs.make_dir_all("$app/Contents/MacOS")?
+        std.sys.write_text("$app/Contents/MacOS/demo", "old")?
+        std.sys.write_text("$app/Contents/stale", "old")?
+        assert can_replace(app)
+
+        let dropped = stage_bundle(app, SIGNED_NAME, signed_archive(), "Demo.app", 65536)?
+        let dropped_path = dropped.path()
+        StagedBundle.discard(move dropped)
+        assert !std.sys.Fs.exists(dropped_path)?
+        assert std.sys.Fs.read_text("$app/Contents/MacOS/demo")? == "old"
+
+        let staged = stage_bundle(app, SIGNED_NAME, signed_archive(), "Demo.app", 65536)?
+        let staged_path = staged.path()
+        assert staged_path.ends_with("/Installed.app") && staged_path != app
+        let staged_text = text_or_error("$staged_path/Contents/MacOS/demo")
+        let installed_text = text_or_error("$app/Contents/MacOS/demo")
+        StagedBundle.commit(move staged)?
+        assert staged_text == "new" && installed_text == "old"
+        assert std.sys.Fs.read_text("$app/Contents/MacOS/demo")? == "new"
+        assert (std.sys.Fs.stat("$app/Contents/MacOS/demo")?.mode & 511) == 493
+        assert (std.sys.Fs.stat("$app/Contents/Info.plist")?.mode & 511) == 420
+        assert !std.sys.Fs.exists("$app/Contents/stale")?
+        assert std.sys.Fs.list(temp.path())?.len() == 1
+    }
+}
+
+test "large entries survive chunked decoding" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        // Incompressible enough to span several input chunks.
+        let body = ""
+        let x: u64 = 1
+        while body.len() < 1500000 {
+            x = (x * 48271) % 2147483647
+            body.push("$x,")
+        }
+        let data = bundle_archive([bundle_file("Big.app/data", body, 420)])?
+        assert data.len() > BUNDLE_CHUNK * 2
+        let app = temp.join("Big.app")?
+        let staged = stage_bundle(app, "big.tgz", data, "Big.app", 4194304)?
+        StagedBundle.commit(move staged)?
+        assert std.sys.Fs.read_text("$app/data")? == body
+        assert (try stage_and_drop(app, data, 65536)) is .Err(.TooLarge)
+        assert (try stage_and_drop(app, data[0..data.len() - 9], 4194304)) is .Err(.InvalidArchive)
+    }
+}
+
+priv fn stage_and_drop(app: str, data: [u8], limit: u64) needs { std.sys.Fs } fails { Error } {
+    let staged = stage_bundle(app, "x.tgz", data, "Big.app", limit) catch {
+        std.sys.IoError { .. } => fail .InvalidConfig
+        e => fail e
+    }
+    StagedBundle.discard(move staged)
+}
+
+test "refuse links, escapes, empty bundles and leave nothing staged" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = temp.join("Big.app")?
+        let link = (tar.Header { path: "Big.app/link", kind: .Symlink, link: "data" }, "")
+        assert (try stage_and_drop(app, bundle_archive([bundle_file("Big.app/data", "x", 420), link])?, 65536)) is .Err(.InvalidArchive)
+        assert (try stage_and_drop(app, bundle_archive([bundle_file("Other.app/data", "x", 420)])?, 65536)) is .Err(.MemberMissing)
+        assert (try stage_and_drop(app, bundle_archive([bundle_file("Big.app/a", "x", 420), bundle_file("Big.app/a", "y", 420)])?, 65536)) is .Err(.InvalidArchive)
+        assert std.sys.Fs.list(temp.path())?.is_empty()
+        assert !can_replace("${temp.path()}/missing/Big.app")
+    }
+}

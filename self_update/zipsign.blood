@@ -1,0 +1,53 @@
+namespace self_update
+
+// Publisher signatures from https://github.com/Kijewski/zipsign on .tar.gz archives.
+// The signature block is a final, empty gzip member. Its comment holds base64 of the magic, a
+// little-endian count and the signatures, then the block's own offset as sixteen hex digits.
+// Each signature covers every byte before the block, with the archive's filename as context.
+
+priv const SIGNATURE_MAGIC: str = "\x0c\x04\x01ed25519ph\x00\x00"
+priv const SIGNATURE_START: [u8; 10] = [0x1f, 0x8b, 0x08, 0x10, 0x80, 0xc8, 0x4f, 0x3a, 0x00, 0xff]
+priv const SIGNATURE_END: [u8; 14] = [0, 1, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]
+priv const MAX_SIGNATURE_BLOCK: u64 = 65536
+
+/// Succeeds when any of `keys` signed this archive under exactly `filename`.
+/// Fails `SignatureMissing` without a well-formed signature block, else `VerificationFailed`.
+pub fn verify_zipsign_tar(data: [u8], filename: str, keys: Vec<[u8; 32]>) fails { Error } {
+    if keys.is_empty() || filename.is_empty() || filename.len() > 255 { fail .InvalidConfig }
+    let tail: u64 = 16 + SIGNATURE_END.len
+    if data.len < tail || data[data.len - SIGNATURE_END.len..data.len] != SIGNATURE_END { fail .SignatureMissing }
+    let end = data.len - tail
+    let start: u64 = 0
+    for i in end..end + 16 {
+        let .Some(digit) = std.enc.hex_nibble(data[i]) else { fail .SignatureMissing }
+        // No real offset needs the top byte, and leaving it out rules out overflow below.
+        if i < end + 2 && digit != 0 { fail .SignatureMissing }
+        start = start * 16 + digit.to_u64()
+    }
+    let text = start + SIGNATURE_START.len
+    if text > end || end - text > MAX_SIGNATURE_BLOCK || data[start..text] != SIGNATURE_START { fail .SignatureMissing }
+    let block = std.enc.base64_decode_vec(data[text..end], .Standard) catch { std.Malformed { .. } => fail .SignatureMissing }
+    let magic = std.bytes.of_str(SIGNATURE_MAGIC)
+    let header = magic.len() + 2
+    if block.len() < header || block[0..magic.len()] != magic { fail .SignatureMissing }
+    let count = block[magic.len()].to_u64() + block[magic.len() + 1].to_u64() * 256
+    if count == 0 || block.len() != header + count * 64 { fail .SignatureMissing }
+
+    let prehash = std.crypto.sha512(data[0..start])
+    for key in keys {
+        for i in 0..count {
+            let at = header + i * 64
+            if ed25519ph_verify(key, std.bytes.of_str(filename), prehash, block[at..at + 64]) { return }
+        }
+    }
+    fail .VerificationFailed
+}
+
+/// Decodes the usual text form of a 32-byte verifying key.
+pub fn verifying_key(base64: str) -> [u8; 32] fails { Error } {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(base64.trim()), .Standard) catch { std.Malformed { .. } => fail .InvalidConfig }
+    if bytes.len() != 32 { fail .InvalidConfig }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = bytes[i] }
+    key
+}

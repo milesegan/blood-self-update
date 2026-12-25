@@ -1,0 +1,101 @@
+namespace self_update
+
+priv fn hex_key(s: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let n = std.enc.hex_decode(s, mut out) catch { std.Malformed { .. } => 0 }
+    assert n == 32
+    out
+}
+
+priv fn hex_signature(s: str) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    let n = std.enc.hex_decode(s, mut out) catch { std.Malformed { .. } => 0 }
+    assert n == 64
+    out
+}
+
+test "RFC 8032 section 7.3 Ed25519ph vector" {
+    let key = hex_key("ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf")
+    let signature = hex_signature("98a70222f0b8121aa9d30f813d683f809e462b469c7ff87639499bb94e6dae4131f85042463c2a355a2003d062adf5aaa10b8c61e636062aaad11c2a26083406")
+    let prehash = std.crypto.sha512("abc")
+    assert ed25519ph_verify(key, "", prehash, signature)
+    assert !ed25519ph_verify(key, "context", prehash, signature)
+    assert !ed25519ph_verify(key, "", std.crypto.sha512("abd"), signature)
+    assert !ed25519ph_verify(key, "", prehash, signature[0..63])
+    for i in [0u64, 31, 32, 63] {
+        let bad = signature
+        bad[i] = bad[i] ^ 1
+        assert !ed25519ph_verify(key, "", prehash, bad)
+    }
+}
+
+test "refuse small-order and non-canonical points and unreduced scalars" {
+    let zero: [u8; 32] = [0; 32]
+    assert point_decode(zero) is .None
+    let one: [u8; 32] = [0; 32]
+    one[0] = 1
+    assert point_decode(one) is .None
+    // y = p + 1 is another spelling of the identity.
+    let alias: [u8; 32] = [0xff; 32]
+    alias[0] = 0xee
+    alias[31] = 0x7f
+    assert point_decode(alias) is .None
+    assert !scalar_is_canonical(GROUP_ORDER)
+    assert scalar_is_canonical(zero)
+}
+
+test "point arithmetic agrees with std.crypto public keys" {
+    // A clamped scalar times the base point is the public key that std derives from the seed.
+    for n in 0..4 {
+        let seed: [u8; 32] = [n.to_u8() * 37 + 5; 32]
+        let digest = std.crypto.sha512(seed)
+        let scalar: [u8; 32] = [0; 32]
+        for i in 0..32 { scalar[i] = digest[i] }
+        scalar[0] = scalar[0] & 248
+        scalar[31] = (scalar[31] & 127) | 64
+        let base = CurvePoint { x: BASE_X, y: BASE_Y, z: FIELD_ONE, t: field_mul(BASE_X, BASE_Y) }
+        let public = std.crypto.ed25519_public(seed)
+        assert point_bytes(point_scale(base, scalar)) == public
+        assert point_decode(public) is .Some(_)
+    }
+}
+
+// Built and signed with zipsign 0.3.0 and a throwaway key.
+priv const SIGNED_NAME: str = "demo-1.0.0.tar.gz"
+priv const SIGNED_KEY: str = "X47ZZ/nmprbm9QWi1MOirdH5u64zuTFh1WyzjDUOZwk="
+priv const SIGNED_ARCHIVE: str = "H4sIAAAAAAACA+2Yb0vCUBSHVy/9FPsCzXP/30EGpoKClWUEvRx6A0O3oTezrxx9g940BTMzyqFuxM7vzRjsst3dPc85u51g1jRB34zLdTOKvCCOnb0HABSAOz/C5hGAEnCJYIQJJRVQFwgVQjruzMkgTxMbjJNH2cMk1yb3T8LAHdnByFSI8jXlRDHwJAEClHJZEsptt86rN7Vm667hzQJrx14vGs0/k6Hx4nE0NWEQ9kylet2q3j42rKo3XuR0UuK+200Gte9/G3R07FySkzdCX99LDiaXLKkvH/Aef/E/P1nnH6RM+BfIf3br3/ksBLUotCa0kxz9z5lg6P/8/C9BM00p+r84/l9Sf4BCkN7/Se/B0P/5rP+qEFwEvatuFv4H9W39BaPo/0xC/R/7f6mkVqj/Ivp/Qf1eq0B6/zNOBfo/b/+3wofIi4eDid351UjO0/T/koNC/+fY/xOhfa2xABTQ//uifnv+YfP/nzPuuID8Hzyni5UunyEJyP/X/m/VBfSTK3bv/4RIVf8p7v/lWf9BU+0T3P8rLv+7U789/wBsY/8fKNb/LBKaZ4QAg8FgMJiC5QOIeJj8ACgAAB+LCBCAyE86AP9EQVFCWldReU5UVXhPWEJvQUFBQkFGaFVXLzRRbVZ0MkppYkpVYXI0cWlhU3dtNE5veGRCMVJqSWsxQXZBckxhUTJ4dGlXT2hyUG9kMWFCc0Uva05OVkhUNGtqZ00rUGFwdWdVWVU4dG53UT0wMDAwMDAwMDAwMDAwMWMwAAEAAP//AAAAAAAAAAA="
+
+priv fn signed_archive() -> Vec<u8> {
+    std.enc.base64_decode_vec(std.bytes.of_str(SIGNED_ARCHIVE), .Standard) catch { std.Malformed { .. } => [] }
+}
+
+test "zipsign archive verifies only with its own name, key and bytes" {
+    let data = signed_archive()
+    let key = verifying_key(SIGNED_KEY)?
+    let other = std.crypto.ed25519_public([7; 32])
+    verify_zipsign_tar(data, SIGNED_NAME, [key])?
+    verify_zipsign_tar(data, SIGNED_NAME, [other, key])?
+    assert (try verify_zipsign_tar(data, "demo-1.0.1.tar.gz", [key])) is .Err(.VerificationFailed)
+    assert (try verify_zipsign_tar(data, SIGNED_NAME, [other])) is .Err(.VerificationFailed)
+    assert (try verify_zipsign_tar(data, SIGNED_NAME, [])) is .Err(.InvalidConfig)
+    let changed = data.clone()
+    changed[40] = changed[40] ^ 1
+    assert (try verify_zipsign_tar(changed, SIGNED_NAME, [key])) is .Err(.VerificationFailed)
+}
+
+test "damaged or absent signature blocks are missing signatures" {
+    let key = verifying_key(SIGNED_KEY)?
+    let data = signed_archive()
+    assert (try verify_zipsign_tar([], SIGNED_NAME, [key])) is .Err(.SignatureMissing)
+    assert (try verify_zipsign_tar(data[0..data.len() - 1], SIGNED_NAME, [key])) is .Err(.SignatureMissing)
+    assert (try verify_zipsign_tar(std.compress.gzip.compress("plain"), SIGNED_NAME, [key])) is .Err(.SignatureMissing)
+    // Every byte of the offset, including values that point outside the file.
+    for i in 0..16 {
+        for b in std.bytes.of_str("f9z") {
+            let bad = data.clone()
+            bad[bad.len() - 30 + i] = b
+            assert (try verify_zipsign_tar(bad, SIGNED_NAME, [key])) is .Err(.SignatureMissing)
+        }
+    }
+    assert (try verifying_key("c2hvcnQ=")) is .Err(.InvalidConfig)
+}

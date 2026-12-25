@@ -100,6 +100,17 @@ the program name. `CheckInterval` uses a caller-chosen timestamp file. Call
   `sums_asset` for a matching sums file, `verify_archive` for downloaded bytes, or `verify` for extracted bytes.
   Without these settings an asset with no digest is accepted. A checksum from the same
   server cannot authenticate a publisher. Blood's pre-alpha crypto is unaudited.
+- Set `verifying_keys` to require a publisher signature from
+  [zipsign](https://github.com/Kijewski/zipsign) on a `.tar.gz` asset. Decode a base64 key
+  with `verifying_key`. The signature covers the archive's filename, so keep the version and
+  platform in the published name. Verification uses this package's own Ed25519ph code on
+  top of `std.crypto.sha512`, and is as unaudited as the rest of Blood's cryptography.
+- For a macOS app, replace the whole bundle: `verified_download`, then
+  `stage_bundle(destination, asset.name, data, "Demo.app", limit)`. Inspect
+  `StagedBundle.path()`, for example with `codesign`, then `commit` or `discard`. `commit`
+  exchanges both trees in one step. `enclosing_app` finds the running app's bundle from its
+  executable path, and `can_replace` tells whether its folder is writable. Links inside a
+  bundle are refused.
 - Downloads and extraction use memory, with defaults of 128 MiB downloaded and
   512 MiB unpacked. Plain files, gzip, XZ, TAR, TGZ, TXZ and ZIP are supported.
   Set `member` to an exact archive path such as
@@ -112,9 +123,9 @@ the program name. `CheckInterval` uses a caller-chosen timestamp file. Call
 ## Port boundaries
 
 This uses Blood records, services and typed failures. It does not reproduce Cargo macros,
-Rust async/client feature flags, progress bars, AWS signing, built-in zipsign,
+Rust async/client feature flags, progress bars, AWS signing, zipsign for `.zip`,
 arbitrary symlink restoration, Windows self-replacement or platform code signing.
-Supply custom transport or verification where needed. A bundle needs explicit mappings.
+Supply custom transport or verification where needed. `install_tree` needs explicit mappings.
 Test releases and backups in a disposable directory before deploying.
 
 MIT. Upstream attribution is retained in LICENSE.

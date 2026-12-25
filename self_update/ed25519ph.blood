@@ -1,0 +1,196 @@
+namespace self_update
+
+// Verify-only Ed25519ph (RFC 8032 section 5.1). std.crypto offers plain Ed25519, whose hash input
+// has no room for the "dom2" prefix that prehashed signatures put before R.
+// The field and point arithmetic follows TweetNaCl: sixteen signed 16-bit limbs. It only handles
+// public data, so it makes no attempt to run in constant time.
+
+priv const FIELD_D: [i64; 16] = [0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070, 0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203]
+priv const FIELD_D2: [i64; 16] = [0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0, 0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406]
+priv const FIELD_SQRT_M1: [i64; 16] = [0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43, 0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83]
+priv const BASE_X: [i64; 16] = [0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c, 0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169]
+priv const BASE_Y: [i64; 16] = [0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666]
+priv const FIELD_ZERO: [i64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+priv const FIELD_ONE: [i64; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// The prime group order L, little endian.
+priv const GROUP_ORDER: [u8; 32] = [
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10
+]
+
+priv struct CurvePoint {
+    x: [i64; 16]
+    y: [i64; 16]
+    z: [i64; 16]
+    t: [i64; 16]
+}
+
+priv const IDENTITY: CurvePoint = CurvePoint { x: FIELD_ZERO, y: FIELD_ONE, z: FIELD_ONE, t: FIELD_ZERO }
+
+priv fn field_carry(mut a: [i64; 16]) {
+    for i in 0..16 {
+        let carry = a[i] >> 16
+        a[i] -= carry << 16
+        if i < 15 { a[i + 1] += carry } else { a[0] += 38 * carry }
+    }
+}
+
+priv fn field_add(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let out = FIELD_ZERO
+    for i in 0..16 { out[i] = a[i] + b[i] }
+    out
+}
+
+priv fn field_sub(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let out = FIELD_ZERO
+    for i in 0..16 { out[i] = a[i] - b[i] }
+    out
+}
+
+priv fn field_mul(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let wide: [i64; 31] = [0; 31]
+    for i in 0..16 {
+        for j in 0..16 { wide[i + j] += a[i] * b[j] }
+    }
+    let out = FIELD_ZERO
+    // 2^256 is 38 modulo 2^255 - 19.
+    for i in 0..16 { out[i] = wide[i] + if i < 15 { 38 * wide[i + 16] } else { 0 } }
+    field_carry(mut out)
+    field_carry(mut out)
+    out
+}
+
+/// Little-endian bytes of the unique representative below 2^255 - 19.
+priv fn field_bytes(a: [i64; 16]) -> [u8; 32] {
+    let n = a
+    for _ in 0..3 { field_carry(mut n) }
+    for _ in 0..2 {
+        let m = FIELD_ZERO
+        let borrow: i64 = 0
+        for i in 0..16 {
+            let limb: i64 = if i == 0 { 0xffed } else if i == 15 { 0x7fff } else { 0xffff }
+            let v = n[i] - limb - borrow
+            borrow = (v >> 16) & 1
+            m[i] = if i < 15 { v & 0xffff } else { v }
+        }
+        if borrow == 0 { n = m }
+    }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..16 {
+        out[2 * i] = (n[i] & 0xff).to_u8()
+        out[2 * i + 1] = ((n[i] >> 8) & 0xff).to_u8()
+    }
+    out
+}
+
+priv fn field_equal(a: [i64; 16], b: [i64; 16]) -> bool { field_bytes(a) == field_bytes(b) }
+
+/// a^(2^252 - 3), the exponent shared by square roots and inversion.
+priv fn field_pow_2523(a: [i64; 16]) -> [i64; 16] {
+    let out = a
+    for step in 0..251 {
+        out = field_mul(out, out)
+        if step != 249 { out = field_mul(out, a) }
+    }
+    out
+}
+
+/// a^(p - 2)
+priv fn field_invert(a: [i64; 16]) -> [i64; 16] {
+    let out = a
+    for step in 0..254 {
+        out = field_mul(out, out)
+        if step != 249 && step != 251 { out = field_mul(out, a) }
+    }
+    out
+}
+
+priv fn point_add(p: CurvePoint, q: CurvePoint) -> CurvePoint {
+    let a = field_mul(field_sub(p.y, p.x), field_sub(q.y, q.x))
+    let b = field_mul(field_add(p.x, p.y), field_add(q.x, q.y))
+    let c = field_mul(field_mul(p.t, q.t), FIELD_D2)
+    let zz = field_mul(p.z, q.z)
+    let d = field_add(zz, zz)
+    let e = field_sub(b, a)
+    let f = field_sub(d, c)
+    let g = field_add(d, c)
+    let h = field_add(b, a)
+    CurvePoint { x: field_mul(e, f), y: field_mul(h, g), z: field_mul(g, f), t: field_mul(e, h) }
+}
+
+/// Multiplies by a little-endian scalar of any length, from the top bit down.
+priv fn point_scale(p: CurvePoint, scalar: [u8]) -> CurvePoint {
+    let acc = IDENTITY
+    for i in 0..scalar.len * 8 {
+        let bit = scalar.len * 8 - 1 - i
+        acc = point_add(acc, acc)
+        if ((scalar[bit / 8] >> (bit % 8).to_u8()) & 1) == 1 { acc = point_add(acc, p) }
+    }
+    acc
+}
+
+priv fn point_bytes(p: CurvePoint) -> [u8; 32] {
+    let inverse = field_invert(p.z)
+    let out = field_bytes(field_mul(p.y, inverse))
+    let x = field_bytes(field_mul(p.x, inverse))
+    out[31] = out[31] | ((x[0] & 1) << 7)
+    out
+}
+
+/// Decodes a point and refuses non-canonical encodings, the identity and points outside the
+/// prime-order group.
+priv fn point_decode(bytes: [u8; 32]) -> Option<CurvePoint> {
+    let y = FIELD_ZERO
+    for i in 0..16 { y[i] = bytes[2 * i].to_i64() + (bytes[2 * i + 1].to_i64() << 8) }
+    y[15] = y[15] & 0x7fff
+    let sign = bytes[31] >> 7
+    let y2 = field_mul(y, y)
+    let u = field_sub(y2, FIELD_ONE)
+    let v = field_add(field_mul(y2, FIELD_D), FIELD_ONE)
+    // x = u v^3 (u v^7)^((p - 5) / 8), up to a square root of -1.
+    let v3 = field_mul(field_mul(v, v), v)
+    let v7 = field_mul(field_mul(v3, v3), v)
+    let x = field_mul(field_mul(u, v3), field_pow_2523(field_mul(u, v7)))
+    if !field_equal(field_mul(field_mul(x, x), v), u) { x = field_mul(x, FIELD_SQRT_M1) }
+    if !field_equal(field_mul(field_mul(x, x), v), u) { return .None }
+    if (field_bytes(x)[0] & 1) != sign { x = field_sub(FIELD_ZERO, x) }
+    let p = CurvePoint { x: x, y: y, z: FIELD_ONE, t: field_mul(x, y) }
+    let identity = point_bytes(IDENTITY)
+    if point_bytes(p) != bytes || bytes == identity { return .None }
+    if point_bytes(point_scale(p, GROUP_ORDER)) != identity { return .None }
+    .Some(p)
+}
+
+priv fn scalar_is_canonical(s: [u8]) -> bool {
+    for i in 0..32 {
+        let at = 31 - i
+        if s[at] != GROUP_ORDER[at] { return s[at] < GROUP_ORDER[at] }
+    }
+    false
+}
+
+/// Verifies an Ed25519ph signature over a SHA-512 `prehash` with a context of at most 255 bytes.
+pub fn ed25519ph_verify(key: [u8; 32], context: [u8], prehash: [u8; 64], signature: [u8]) -> bool {
+    if signature.len != 64 || context.len > 255 { return false }
+    let s = signature[32..64]
+    if !scalar_is_canonical(s) { return false }
+    let r: [u8; 32] = [0; 32]
+    for i in 0..32 { r[i] = signature[i] }
+    let .Some(a) = point_decode(key) else { return false }
+    if point_decode(r) is .None { return false }
+
+    let hash = std.crypto.Sha512.new()
+    hash.update("SigEd25519 no Ed25519 collisions")
+    hash.update([1, context.len.to_u8()])
+    hash.update(context)
+    hash.update(r)
+    hash.update(key)
+    hash.update(prehash)
+    let h = hash.finish()
+
+    // R == [s]B - [h]A. The key has prime order, so h needs no reduction modulo L.
+    let base = CurvePoint { x: BASE_X, y: BASE_Y, z: FIELD_ONE, t: field_mul(BASE_X, BASE_Y) }
+    let minus_a = CurvePoint { x: field_sub(FIELD_ZERO, a.x), y: a.y, z: a.z, t: field_sub(FIELD_ZERO, a.t) }
+    point_bytes(point_add(point_scale(base, s), point_scale(minus_a, h))) == r
+}
