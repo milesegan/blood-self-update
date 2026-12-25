@@ -25,12 +25,14 @@ Add the following dependencies and run `blood pkg lock`.
 Dep {
     name: "self_update"
     source: .Path { path: "../self_update" }
-    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    allow_ffi: true
 }
 Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
-The capability list follows the upstream HTTP package manifest. The transport
+From another repository, use a `.Git` source with `path: "self_update"`. `restart` calls
+`execve`, which needs `allow_ffi`. The capability list follows the upstream HTTP package manifest. The transport
 does not spawn processes or write temporary request files.
 
 ```blood
