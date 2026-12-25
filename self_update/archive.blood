@@ -1,0 +1,168 @@
+namespace self_update
+
+pub fn verify_checksum(data: [u8], digest: str) fails { Error } {
+    let parts = std.text.ascii_lower_str(digest.trim()).split(":")
+    if parts.len() != 2 { fail .UnsupportedDigest }
+    let actual = match parts[0] {
+        "sha256" => std.enc.hex_32(std.crypto.sha256(data))
+        "sha512" => std.enc.hex_str(std.crypto.sha512(data))
+        _ => fail .UnsupportedDigest
+    }
+    if parts[1].trim() != actual { fail .ChecksumMismatch }
+}
+
+priv fn tagged(hex: str) -> str fails { Error } {
+    if !std.enc.is_lower_hex(std.text.ascii_lower_str(hex)) { fail .UnsupportedDigest }
+    if hex.len() == 64 { return "sha256:$hex" }
+    if hex.len() == 128 { return "sha512:$hex" }
+    fail .UnsupportedDigest
+}
+
+pub fn checksum_from_sums(sums: str, filename: str) -> str fails { Error } {
+    let single = sums.trim()
+    if !single.is_empty() && std.enc.is_lower_hex(std.text.ascii_lower_str(single)) { return tagged(single)? }
+    for line in sums.lines() {
+        let s = line.trim().replace("\t", " ")
+        if s.is_empty() || s.starts_with("#") { continue }
+        if (s.find(" (") ?? s.len()) < s.len() {
+            let open = s.find(" (") ?? 0
+            let marker = s.find_from(") = ", open + 2) ?? s.len()
+            if marker < s.len() {
+                let names = s[open + 2..marker].clone().replace("\\", "/").split("/")
+                if names[names.len() - 1] == filename { return tagged(s[marker + 4..s.len()].trim())? }
+                continue
+            }
+        }
+        let i = s.find(" ") catch { NotFound {} => continue }
+        let path = s[i..s.len()].trim().replace("\\", "/")
+        let parts = path.split("/")
+        let leaf = parts[parts.len() - 1]
+        if leaf == filename || leaf == "*$filename" { return tagged(s[0..i])? }
+    }
+    fail .ChecksumMissing
+}
+
+pub fn safe_member(path: str) -> bool {
+    for part in path.split("/") { if !safe_name(part) { return false } }
+    !path.is_empty()
+}
+
+pub struct Variables {
+    pub bin: str
+    pub version: str
+    pub target: str
+}
+
+priv fn push_component(mut result: str, value: str) fails { Error } {
+    if !safe_name(value) { fail .UnsafeName }
+    result.push(value)
+}
+
+pub fn member_path(pattern: str, vars: Variables) -> str fails { Error } {
+    let at: u64 = 0
+    let result = ""
+    loop {
+        let start = pattern.find_from("{{", at) catch { NotFound {} => break }
+        result.push(pattern[at..start])
+        let end = pattern.find_from("}}", start + 2) catch { _ => fail .InvalidConfig }
+        let token = pattern[start + 2..end].trim()
+        match token {
+            "version" => push_component(mut result, vars.version)?
+            "target" => push_component(mut result, vars.target)?
+            "bin" => push_component(mut result, vars.bin)?
+            _ => fail .InvalidConfig
+        }
+        at = end + 2
+    }
+    result.push(pattern[at..pattern.len()])
+    if !safe_member(result) { fail .UnsafeName }
+    result
+}
+
+priv fn tar_members(data: [u8], paths: Vec<str>, limit: u64) -> Vec<Vec<u8>> fails { Error } {
+    let reader = tar.Reader.new()
+    reader.push(data)
+    reader.finish()
+    let result: Vec<Vec<u8>> = []
+    let wanted: Map<str, u64> = Map.new()
+    for i in 0..paths.len() {
+        wanted.insert(paths[i].clone(), i)
+        result.push([])
+    }
+    let found = Vec.filled(paths.len(), false)
+    let active: Option<u64> = .None
+    let remaining = limit
+    loop {
+        let step = reader.next() catch { _ => fail .InvalidArchive }
+        match step {
+            .Entry(h) => {
+                let path = if h.path.starts_with("./") { h.path[2..h.path.len()].clone() } else { h.path.clone() }
+                active = wanted.lookup(path)
+                if active is .Some(i) {
+                    if found[i] || h.kind != .Regular { fail .InvalidArchive }
+                    if h.size > remaining { fail .TooLarge }
+                    remaining -= h.size
+                    found[i] = true
+                }
+            }
+            .Data { at, len } => {
+                if active is .Some(i) { result[i].push_bytes(reader.buffer()[at..at + len]) }
+            }
+            .EntryEnd => active = .None
+            .NeedMore => fail .InvalidArchive
+            .End => break
+        }
+    }
+    if found.contains(false) { fail .MemberMissing }
+    result
+}
+
+priv fn members(name: str, data: Vec<u8>, paths: Vec<str>, limit: u64) -> Vec<Vec<u8>> fails { Error } {
+    if !safe_name(name) { fail .UnsafeName }
+    if limit == 0 || paths.is_empty() { fail .InvalidConfig }
+    let seen: Set<str> = Set.new()
+    for path in paths {
+        if !safe_member(path) { fail .UnsafeName }
+        if !seen.insert(path.clone()) { fail .InvalidConfig }
+    }
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".zip") {
+        let opts = zip.Options { max_entry_bytes: limit, max_inflate_bytes: limit, max_inflated_bytes: limit }
+        let archive = zip.Archive.from_bytes_with(data, opts) catch { _ => fail .InvalidArchive }
+        let result: Vec<Vec<u8>> = []
+        for path in paths {
+            let .Some(index) = archive.find(path) else { fail .MemberMissing }
+            let kind = (archive.entries()[index].external_attrs >> 16) & 61440
+            if kind != 0 && kind != 32768 { fail .InvalidArchive }
+            result.push(archive.bytes_at(index, opts) catch { _ => fail .InvalidArchive })
+        }
+        return result
+    }
+    if lower.ends_with(".tgz") || lower.ends_with(".tar.gz") {
+        let plain = std.compress.gzip.decompress(data, limit) catch { _ => fail .InvalidArchive }
+        return tar_members(plain, paths, limit)?
+    }
+    if lower.ends_with(".txz") || lower.ends_with(".tar.xz") {
+        let plain = xz.decompress(data, limit) catch { _ => fail .InvalidArchive }
+        return tar_members(plain, paths, limit)?
+    }
+    if lower.ends_with(".tar") { return tar_members(data, paths, limit)? }
+    fail .InvalidArchive
+}
+
+/// Selects a single member without ever writing archive paths to disk.
+pub fn extract(name: str, data: Vec<u8>, path: str, limit: u64) -> Vec<u8> fails { Error } {
+    if !safe_name(name) || !safe_member(path) { fail .UnsafeName }
+    if limit == 0 { fail .InvalidConfig }
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".tar") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") ||
+        lower.ends_with(".tar.xz") || lower.ends_with(".txz") || lower.ends_with(".zip") {
+        let files = members(name, data, [path.clone()], limit)?
+        return files.pop() catch { _ => fail .MemberMissing }
+    }
+    if lower.ends_with(".gz") { return std.compress.gzip.decompress(data, limit) catch { _ => fail .InvalidArchive } }
+    if lower.ends_with(".xz") { return xz.decompress(data, limit) catch { _ => fail .InvalidArchive } }
+    if lower.ends_with(".zst") || lower.ends_with(".bz2") || lower.ends_with(".7z") { fail .InvalidArchive }
+    if data.len() > limit { fail .TooLarge }
+    data.clone()
+}

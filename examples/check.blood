@@ -1,0 +1,13 @@
+namespace demo
+
+/// Read-only example. Does not download assets or modify the executable.
+pub fn main() fails { self_update.Error, std.sys.IoError } {
+    provide { std.sys.Host, self_update.Curl("") } {
+        let source = self_update.github("jaemk", "self_update")
+        let releases = self_update.list_releases(source)?
+        let query = self_update.Selection { current_version: "0.0.0", target: self_update.get_target()?, strategy: .Latest }
+        if self_update.choose_latest_release(releases, query)? is .Some(r) {
+            std.sys.Stdio.write_out("Latest release: ${r.version}\n")?
+        }
+    }
+}

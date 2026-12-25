@@ -1,0 +1,216 @@
+namespace self_update
+
+priv layer Fake: Http {
+    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
+        if binary { return Response { data: std.bytes.of_str("hello") } }
+        Response { data: std.bytes.of_str(r#"[{"tag_name":"v1.2.3","body":null,"assets":[{"name":"app-linux","url":"https://example.org/app"}]}]"#) }
+    }
+}
+
+test "forge listing" {
+    provide { Fake } {
+        let releases = list_releases(github("org", "repo"))?
+        assert releases[0].version == "1.2.3"
+    }
+}
+
+test "invalid curl URL fails before launch" {
+    provide { std.sys.Host, Curl("") } {
+        assert (try download("file:///tmp/test", 50)) is .Err(.InvalidConfig)
+    }
+}
+
+test "update and failed validation" {
+    provide { std.sys.Host, Fake } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dest = temp.join("app")?
+        let config = Config {
+            source: github("org", "repo"),
+            selection: Selection { current_version: "1.0.0", target: "linux" },
+            bin_name: "app", install_path: dest.clone(), show_output: false, no_confirm: true
+        }
+        let status = update(config)?
+        assert status.updated && status.version == "1.2.3"
+        assert std.sys.Fs.read_text(dest)? == "hello"
+        assert (std.sys.Fs.stat(dest)?.mode & 64) != 0
+        std.sys.write_text(dest, "old")?
+        config.checksum = "sha256:00"
+        let rejected = try {
+            let _ = update(config)?
+            false
+        } catch { Error.ChecksumMismatch => true, e => fail e }
+        assert rejected
+        let r = check(config)? ?? Release { version: "" }
+        let asset = selected_asset(r, config.selection)?
+        config.require_digest = true
+        assert (try verified_download(config, r, asset)) is .Err(.ChecksumMissing)
+        assert (try download(asset.download_url, 2)) is .Err(.TooLarge)
+        assert std.sys.Fs.read_text(dest)? == "old"
+        let interval = CheckInterval { stamp_path: temp.join("stamp")?, seconds: 600 }
+        assert interval.should_check()?
+        interval.record_check()?
+        assert !interval.should_check()?
+        std.sys.write_text(interval.stamp_path, "bad")?
+        assert interval.should_check()?
+        std.sys.write_text(interval.stamp_path, "9999999999")?
+        assert interval.should_check()?
+    }
+}
+
+priv layer Bucket: Http {
+    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
+        if origin(url)? != "https://bucket.example" { fail .Transport }
+        let data = if url.contains("continuation-token=") {
+            "<ListBucketResult><Contents><Key>app-v1.2.0-x86_64-unknown-linux-gnu</Key></Contents></ListBucketResult>"
+        } else {
+            "<ListBucketResult><Contents><Key>app-v1.2.0-x86_64-linux</Key></Contents><NextContinuationToken>more</NextContinuationToken></ListBucketResult>"
+        }
+        Response { data: std.bytes.of_str(data) }
+    }
+}
+
+test "S3 variants across pages" {
+    provide { Bucket } {
+        let releases = list_releases(s3("https://bucket.example", ""))?
+        assert releases.len() == 1 && releases[0].assets.len() == 2
+        let target = "x86_64-unknown-linux-gnu"
+        let asset = selected_asset(releases[0], Selection { target: target.clone(), current_version: "1.0.0" })?
+        assert asset.name.contains(target)
+    }
+}
+
+priv fn reply(meta: str) -> Response fails { Error } {
+    response(std.sys.BytesOutput { status: .Code(0), stdout: [], stderr: std.bytes.of_str(meta) }, 100)?
+}
+
+test "HTTP throttling and page metadata" {
+    assert (try reply("403\n0\n\n\n")) is .Err(.RateLimited)
+    assert (try reply("403\n\n\n\n")) is .Err(.Http(403))
+    assert (try reply("429\n\n\n\n")) is .Err(.RateLimited)
+    assert reply("200\n\n\n<url>; rel=\"next\"\n")?.has_next == .Some(true)
+    assert reply("200\n\n\n<url>; rel=\"prev\"\n")?.has_next == .Some(false)
+}
+
+priv layer Compressed: Http {
+    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
+        if binary { return Response { data: std.compress.gzip.compress("hello") } }
+        Response { data: std.bytes.of_str(r#"[{"tag_name":"v1.2.3","assets":[{"name":"app-linux.gz","url":"https://example.org/app.gz"}]}]"#) }
+    }
+}
+
+priv fn gzip_header(data: [u8]) -> bool {
+    data.len >= 2 && data[0] == 31 && data[1] == 139
+}
+
+priv fn hello_binary(data: [u8]) -> bool {
+    (std.text.from_utf8_slice(data) ?? "") == "hello"
+}
+
+test "separate archive and binary hooks" {
+    provide { std.sys.Host, Compressed } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        std.sys.write_text(path, "old")?
+        let config = Config {
+            source: github("org", "repo"), install_path: path.clone(), bin_name: "app",
+            selection: Selection { current_version: "1.0.0", target: "linux" },
+            no_confirm: true, show_output: false, verify_archive: .Some(gzip_header), verify: .Some(gzip_header)
+        }
+        let rejected = try {
+            let _ = update(config)?
+            false
+        } catch { Error.VerificationFailed => true, e => fail e }
+        assert rejected && std.sys.Fs.read_text(path)? == "old"
+        config.verify = .Some(hello_binary)
+        assert update(config)?.updated
+        assert std.sys.Fs.read_text(path)? == "hello"
+    }
+}
+
+priv layer Sums: Http {
+    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
+        Response { data: std.bytes.of_str(if url == "sums" { "oversized" } else { "ok" }) }
+    }
+}
+
+test "sidecar cap and payload selection" {
+    provide { Sums } {
+        let sidecar = ReleaseAsset { name: "app-linux.sha256", download_url: "sums" }
+        let payload = ReleaseAsset { name: "app-linux", download_url: "app" }
+        let r = Release { version: "1.2.0", assets: [sidecar.clone(), payload.clone()] }
+        let config = Config {
+            source: github("a", "b"), selection: Selection { current_version: "1.0.0", target: "linux" },
+            bin_name: "app", install_path: "/opt/app", sums_asset: sidecar.name.clone(), max_download_size: 3
+        }
+        assert (try verified_download(config, r, payload)) is .Err(.TooLarge)
+        assert selected_asset(r, config.selection)?.name == "app-linux"
+        config.selection.asset_name = "missing"
+        assert (try selected_asset(r, config.selection)) is .Err(.AssetMissing)
+        config.selection.asset_name = "app-linux"
+        assert selected_asset(r, config.selection)?.name == "app-linux"
+    }
+}
+
+priv layer Pages: Http {
+    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
+        let first = url == "https://host/api/v1/repos/org/repo/releases?limit=50&page=1"
+        if !first && url != "https://host/api/v1/repos/org/repo/releases?limit=50&page=2" { fail .Transport }
+        let data = std.bytes.of_str(r#"[{"tag_name":"v1.0.0","assets":[{"name":"x","browser_download_url":"https://host/x"}]}]"#)
+        Response { data: data, has_next: .Some(first) }
+    }
+}
+
+test "Gitea short first page and page limit" {
+    provide { Pages } {
+        let source = gitea("https://host", "org", "repo")
+        let releases = list_releases(source)?
+        assert releases.len() == 2 && releases[1].assets[0].download_url == "https://host/x"
+        source.max_pages = 1
+        assert (try list_releases(source)) is .Err(.PageLimit)
+    }
+}
+
+test "prompt origin excludes credentials" {
+    assert origin("https://host/path?token=private#x")? == "https://host"
+    assert (try origin("https://user:pass@host/path")) is .Err(.InvalidConfig)
+}
+
+priv layer Interactive(move allowed: bool): Http {
+    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
+        if binary {
+            if !allowed { fail .Transport }
+            return Response { data: std.bytes.of_str("new") }
+        }
+        Response { data: std.bytes.of_str(r#"[{"tag_name":"v1.1.0","assets":[{"name":"app-linux","url":"https://host/app?token=secret"}]}]"#) }
+    }
+}
+
+test "prompt rejects EOF and no before downloading and accepts yes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        std.sys.write_text(path, "old")?
+        let config = Config {
+            source: github("org", "repo"), install_path: path.clone(), bin_name: "app",
+            selection: Selection { current_version: "1.0.0", target: "linux" }
+        }
+        provide { std.sys.Stdio.Capture, Interactive(false) } {
+            for answer in ["", "no\n"] {
+                std.sys.Stdio.Capture.feed_text(answer)
+                let denied = try {
+                    let _ = update(config)?
+                    false
+                } catch { Error.Declined => true, e => fail e }
+                assert denied && std.sys.Fs.read_text(path)? == "old"
+            }
+            assert !std.sys.Stdio.Capture.stdout_text()?.contains("secret")
+        }
+        provide { std.sys.Stdio.Capture, Interactive(true) } {
+            std.sys.Stdio.Capture.feed_text("Yes\n")
+            assert update(config)?.updated && std.sys.Fs.read_text(path)? == "new"
+        }
+    }
+}

@@ -1,0 +1,47 @@
+namespace self_update
+
+test "explicit tree mappings publish together or leave old tree intact" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dest = temp.join("App")?
+        let archive = zip.Archive.new()
+        archive.put("app", "abc", .Stored)?
+        archive.put("notes", "notes", .Deflated)?
+        let files: Vec<Mapping> = [Mapping { member: "app", relative_path: "bin/app", executable: true }]
+        let path = "$dest/bin/app"
+        install_tree(dest, "update.zip", archive.to_bytes(), files, 65536)?
+        assert std.sys.Fs.read_text(path)? == "abc"
+        std.sys.write_text(path, "old")?
+        files.push(Mapping { member: "notes", relative_path: "docs/notes" })
+        let broken = files.clone()
+        broken.push(Mapping { member: "missing", relative_path: "bin/other" })
+        let failed = try {
+            install_tree(dest, "update.zip", archive.to_bytes(), broken, 65536)?
+            false
+        } catch { Error.MemberMissing => true, e => fail e }
+        assert failed
+        assert std.sys.Fs.read_text(path)? == "old"
+        install_tree(dest, "update.zip", archive.to_bytes(), files, 65536)?
+        assert std.sys.Fs.read_text(path)? == "abc"
+        assert std.sys.Fs.read_text("$dest/docs/notes")? == "notes"
+    }
+}
+
+test "reject unsafe remote names and traversal" {
+    for s in ["..", ".", "", "/root", "C:relative", "a\\b", "a\nb"] { assert !safe_name(s) }
+    assert !safe_member("bin/../evil")
+    assert (try member_path("{{version}}/app", Variables { bin: "app", version: "../bad", target: "host" })) is .Err(.UnsafeName)
+}
+
+test "non-executable replacement clears execute permissions" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("file")?
+        install_file(path, "old", true)?
+        assert (std.sys.Fs.stat(path)?.mode & 73) != 0
+        install_file(path, "data", false)?
+        assert (std.sys.Fs.stat(path)?.mode & 73) == 0
+    }
+}

@@ -1,0 +1,31 @@
+namespace self_update
+
+test "manifest schema and relative URL" {
+    let p = parse_page(manifest("https://example.org/dist/list.json"), r#"{"schema":1,"releases":[{"version":"1.0.0","assets":[{"name":"app","url":"file"}]}]}"#)?
+    assert p.releases[0].assets[0].download_url == "https://example.org/dist/file"
+}
+
+test "S3 continuation and URL encoding" {
+    let p = parse_page(s3("https://bucket.example", "pub/"), "<ListBucketResult><Contents><Key>pub/my app-v1.0.0-linux</Key></Contents><IsTruncated>true</IsTruncated><NextContinuationToken>x&amp;y</NextContinuationToken></ListBucketResult>")?
+    assert p.continuation == "x&y"
+    assert p.releases[0].assets[0].download_url == "https://bucket.example/pub/my%20app-v1.0.0-linux"
+}
+
+test "gitlab and gitee" {
+    let gl = parse_page(gitlab("org/repo"), r#"[{"tag_name":"v1.2.3","description":"notes","assets":{"links":[{"name":"app","url":"https://example.org/app"}]}}]"#)?
+    assert gl.releases[0].body == "notes"
+    let ge = parse_page(gitee("a","b"), r#"[{"tag_name":"1.0.0","assets":[{},{"name":"app","browser_download_url":"https://example.org/app"}]}]"#)?
+    assert ge.releases[0].assets.len() == 1
+}
+
+test "manifest defaults and extension fields" {
+    let source = manifest("https://example.org/data.json")
+    assert parse_page(source, r#"{"schema":1}"#)?.releases.is_empty()
+    let page = parse_page(source, r#"{"schema":1,"releases":[{"version":"1.0.0","body":{},"prerelease":5}]}"#)?
+    assert page.releases[0].assets.is_empty()
+}
+
+test "relative URL with embedded scheme" {
+    let url = resolve_url("https://host/releases/index.json", "app?redirect=https://cdn.example/file")
+    assert url == "https://host/releases/app?redirect=https://cdn.example/file"
+}

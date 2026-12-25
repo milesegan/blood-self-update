@@ -1,0 +1,186 @@
+namespace self_update
+
+@derive(Copy, Eq)
+pub enum Backend {
+    Github
+    Gitlab
+    Gitea
+    Gitee
+    Manifest
+    S3
+}
+
+pub struct Source {
+    pub backend: Backend
+    /// HTTPS listing endpoint, manifest URL, or bucket root without query.
+    pub url: str
+    pub tag_prefix: str = ""
+    pub key_prefix: str = ""
+    pub max_pages: u64 = 32
+}
+
+priv fn encode(value: str) -> str {
+    let s = ""
+    std.enc.push_percent(mut s, value, .Component)
+    s
+}
+
+pub fn github(owner: str, repo: str) -> Source {
+    Source { backend: .Github, url: "https://api.github.com/repos/${encode(owner)}/${encode(repo)}/releases" }
+}
+
+pub fn gitlab(project: str) -> Source {
+    Source { backend: .Gitlab, url: "https://gitlab.com/api/v4/projects/${encode(project)}/releases" }
+}
+
+pub fn gitea(server: str, owner: str, repo: str) -> Source {
+    Source { backend: .Gitea, url: "$server/api/v1/repos/${encode(owner)}/${encode(repo)}/releases" }
+}
+
+pub fn gitee(owner: str, repo: str) -> Source {
+    Source { backend: .Gitee, url: "https://gitee.com/api/v5/repos/${encode(owner)}/${encode(repo)}/releases" }
+}
+
+pub fn manifest(url: str) -> Source {
+    Source { backend: .Manifest, url: url.clone() }
+}
+
+pub fn s3(bucket_url: str, prefix: str) -> Source {
+    Source { backend: .S3, url: bucket_url.clone(), key_prefix: prefix.clone() }
+}
+
+pub struct Page {
+    pub releases: Vec<Release> = []
+    pub count: u64 = 0
+    pub continuation: str = ""
+}
+
+priv fn resolve_url(base: str, url: str) -> str {
+    if url.starts_with("https://") || url.starts_with("http://") || url.is_empty() { return url.clone() }
+    let path = base.split("?")[0].split("#")[0].clone()
+    let slash: u64 = 0
+    for i in 8..path.len() {
+        if path.byte(i) == 47 {
+            slash = i
+            if url.starts_with("/") { break }
+        }
+    }
+    let root = if slash == 0 { path.clone() } else { path[0..slash].clone() }
+    if url.starts_with("/") { "$root$url" } else { "$root/$url" }
+}
+
+priv fn json_page(source: Source, data: [u8]) -> Page fails { std.json.Bad, Error } {
+    let root = std.json.Cursor.new(data)
+    root.skip_value()?
+    if !root.at_end() { fail .InvalidResponse }
+    let rows = std.json.Cursor.new(data)
+    let kind = source.backend
+    let static_file = kind == .Manifest
+    if static_file {
+        if rows.field("schema")?.as_u64()? != 1 { fail .InvalidResponse }
+        let .Some(items) = rows.get_field("releases")? else { return Page {} }
+        rows = items
+    }
+    let page = Page {}
+    loop {
+        let .Some(row) = rows.next_elem()? else { break }
+        page.count += 1
+        if !static_file && row.bool_or("draft", false)? { continue }
+        let tag = row.field(if static_file { "version" } else { "tag_name" })?.as_str()?
+        let v = tag.clone()
+        if !static_file {
+            if !tag.starts_with(source.tag_prefix) { continue }
+            let start = source.tag_prefix.len()
+            while start < tag.len() && tag.byte(start) == 118 { start += 1 }
+            v = tag[start..tag.len()].clone()
+        }
+        let _ = semver.Version.parse(v) catch { semver.Error { .. } => continue }
+        let assets = if static_file {
+            row.get_field("assets")? ?? std.json.Cursor.new("[]")
+        } else { row.field("assets")? }
+        let notes = ""
+        if kind == .Gitlab {
+            assets = assets.field("links")?
+            if row.opt_field("_links")? is .Some(links) { notes = links.str_or("self", "")? }
+        } else {
+            notes = row.str_or(if static_file { "notes_url" } else { "html_url" }, "")?
+        }
+        let release = Release {
+            version: v,
+            name: if static_file { tag.clone() } else { row.str_or("name", tag)? },
+            date: row.str_or(if static_file { "date" } else { "created_at" }, "")?,
+            body: if static_file { "" } else { row.str_or(if kind == .Gitlab { "description" } else { "body" }, "")? },
+            release_notes_url: notes,
+            prerelease: !static_file && row.bool_or("prerelease", false)?
+        }
+        loop {
+            let .Some(item) = assets.next_elem()? else { break }
+            let field = if kind == .Gitea || kind == .Gitee { "browser_download_url" } else { "url" }
+            let name = item.str_or("name", "")?
+            let url = item.str_or(field, "")?
+            if name.is_empty() || url.is_empty() {
+                if kind == .Gitee { continue }
+                fail .InvalidResponse
+            }
+            release.assets.push(ReleaseAsset {
+                name: name, download_url: resolve_url(source.url, url), digest: item.str_or("digest", "")?
+            })
+        }
+        page.releases.push(release)
+    }
+    page
+}
+
+pub fn parse_page(source: Source, data: [u8]) -> Page fails { Error } {
+    if source.backend == .S3 { return bucket_page(source, data)? }
+    json_page(source, data) catch {
+        std.json.Bad { .. } => fail .InvalidResponse
+        e => fail e
+    }
+}
+
+priv fn bucket_asset(source: Source, key: str, mut page: Page) {
+    if !key.starts_with(source.key_prefix) { return }
+    let path = key.split("/")
+    let name = path[path.len() - 1].clone()
+    let parts = name.split("-")
+    if parts.len() < 3 { return }
+    for i in 1..(parts.len() - 1) {
+        let part = parts[i]
+        let v = if part.starts_with("v") || part.starts_with("V") { part[1..part.len()].clone() } else { part.clone() }
+        let parsed = semver.Version.parse(v) catch { semver.Error { .. } => continue }
+        if !parsed.build.is_empty() { continue }
+        let escaped = ""
+        std.enc.push_percent(mut escaped, key, .Path)
+        let asset = ReleaseAsset { name: name.clone(), download_url: "${source.url}/$escaped" }
+        let app = std.text.join(parts.slice(0, i), "-")
+        page.releases.push(Release { name: app, version: v, assets: [asset] })
+        return
+    }
+}
+
+priv fn bucket_page(source: Source, data: [u8]) -> Page fails { Error } {
+    let scanner = xml.Scanner.new()
+    scanner.push(data)
+    scanner.finish()
+    let page = Page {}
+    let field = ""
+    let truncated = false
+    let root = false
+    loop {
+        let step = scanner.next() catch { _ => fail .InvalidResponse }
+        let .Token(t) = step else { break }
+        let buf_bytes = scanner.buffer()
+        if t.kind == .StartTag {
+            field = std.text.from_utf8_slice(t.local(buf_bytes)) catch { _ => fail .InvalidResponse }
+            if field == "ListBucketResult" { root = true }
+        } else if t.kind == .Text {
+            let value = xml.decode(t.content(buf_bytes))
+            if field == "Key" { bucket_asset(source, value, mut page) }
+            if field == "NextContinuationToken" { page.continuation = value.clone() }
+            if field == "IsTruncated" { truncated = value == "true" }
+        } else { field = "" }
+    }
+    if !root || (truncated && page.continuation.is_empty()) { fail .InvalidResponse }
+    page
+}

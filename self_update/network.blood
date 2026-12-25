@@ -1,0 +1,123 @@
+namespace self_update
+
+pub struct Response {
+    pub data: Vec<u8>
+    pub has_next: Option<bool> = .None
+}
+
+pub service Http {
+    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error }
+}
+
+priv fn origin(url: str) -> str fails { Error } {
+    if !url.starts_with("https://") || !clean(url) || url.contains("\\") || url.contains(" ") { fail .InvalidConfig }
+    if url.contains("\"") { fail .InvalidConfig }
+    let end = url.len()
+    for delimiter in ["/", "?", "#"] {
+        let index = url.find_from(delimiter, 8) ?? url.len()
+        if index < end { end = index }
+    }
+    let host = url[8..end]
+    if host.is_empty() || host.contains("@") || host.contains("%") { fail .InvalidConfig }
+    url[0..end].clone()
+}
+
+priv fn response(move output: std.sys.BytesOutput, limit: u64) -> Response fails { Error } {
+    if output.truncated || output.status == .Code(63) || output.stdout.len() > limit { fail .TooLarge }
+    if output.status != .Code(0) { fail .Transport }
+    let meta = std.text.from_utf8(output.stderr) catch { _ => fail .Transport }
+    let lines = meta.split("\n")
+    if lines.len() < 4 { fail .Transport }
+    let status = std.num.parse_u64(lines[0]) catch { _ => fail .Transport }
+    if status == 429 || (status == 403 && (lines[1].trim() == "0" || !lines[2].trim().is_empty())) { fail .RateLimited }
+    if status != 200 { fail .Http(status) }
+    let next: Option<bool> = if lines[3].is_empty() { .None } else {
+        .Some(lines[3].contains("rel=\"next\"") || lines[3].contains("rel=next"))
+    }
+    Response { data: output.stdout, has_next: next }
+}
+
+/// Supply the exact HTTPS origin (without trailing slash) for bearer auth, or "".
+/// curl reads SELF_UPDATE_TOKEN from its environment only for that origin.
+pub layer Curl(move auth_origin: str): Http needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
+        let server = origin(url)?
+        if limit == 0 { fail .InvalidConfig }
+        let cmd = std.sys.command("curl")
+        cmd.args = ["-q", "--silent", "--globoff", "--location", "--max-redirs", "8",
+            "--proto", "=https", "--proto-redir", "=https", "--max-time", "300",
+            "--user-agent", "blood-self-update", "--max-filesize", "$limit", "--write-out", "%{stderr}%{http_code}\n%header{x-ratelimit-remaining}\n%header{retry-after}\n%header{link}\n"]
+        if binary {
+            cmd.args.push("--header")
+            cmd.args.push("Accept: application/octet-stream")
+        }
+        if !auth_origin.is_empty() {
+            if origin(auth_origin)? != auth_origin { fail .InvalidConfig }
+            if server == auth_origin {
+                cmd.args.push("--variable")
+                cmd.args.push("%SELF_UPDATE_TOKEN")
+                cmd.args.push("--expand-header")
+                cmd.args.push("Authorization: Bearer {{SELF_UPDATE_TOKEN}}")
+            }
+        }
+        // Keep signed URLs out of the process argument list. The URL validator
+        // rejects quotes, backslashes and control characters before interpolation.
+        let temp = std.r#test.TempDir.new() catch { _ => fail .Transport }
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = temp.join("curl.conf") catch { _ => fail .Transport }
+        std.sys.write_text(config, "url = \"${url}\"\n") catch { _ => fail .Transport }
+        cmd.args.push("--config")
+        cmd.args.push(config)
+        let capture = if limit < 16384 { 16384 } else { limit }
+        let result = std.sys.run_bytes(cmd, capture) catch { _ => fail .Transport }
+        response(move result, limit)?
+    }
+}
+
+pub fn download(url: str, limit: u64) -> Vec<u8> needs { Http } fails { Error } {
+    let bytes = Http.get(url, true, limit)?.data
+    if bytes.len() > limit { fail .TooLarge }
+    if bytes.is_empty() { fail .InvalidResponse }
+    bytes
+}
+
+pub fn list_releases(source: Source) -> Vec<Release> needs { Http } fails { Error } {
+    let result: Vec<Release> = []
+    let groups: Map<str, u64> = Map.new()
+    let token = ""
+    let bucket = source.backend == .S3
+    let limit: u64 = 16777216
+    let page_size: u64 = if source.backend == .Gitea { 50 } else { 100 }
+    for index in 0..source.max_pages {
+        let url = source.url.clone()
+        let sep = if url.contains("?") { "&" } else { "?" }
+        if bucket {
+            url.push(sep)
+            url.push("list-type=2&prefix=${encode(source.key_prefix)}")
+            if !token.is_empty() { url.push("&continuation-token=${encode(token)}") }
+        } else if source.backend != .Manifest {
+            let key = if source.backend == .Gitea { "limit" } else { "per_page" }
+            url.push("${sep}$key=$page_size&page=${index + 1}")
+        }
+        let reply = Http.get(url, false, limit)?
+        let data = reply.data
+        if data.len() > limit { fail .TooLarge }
+        let page = parse_page(source, data)?
+        for release in page.releases {
+            if bucket {
+                let key = "${release.name}/${release.version}"
+                if groups.lookup(key) is .Some(i) {
+                    for asset in release.assets { result[i].assets.push(asset.clone()) }
+                    continue
+                }
+                groups.insert(key, result.len())
+            }
+            result.push(release.clone())
+        }
+        token = page.continuation.clone()
+        if source.backend == .Manifest || (bucket && token.is_empty()) || (!bucket && !(reply.has_next ?? (page.count >= page_size))) {
+            return result
+        }
+    }
+    fail .PageLimit
+}
