@@ -1,0 +1,103 @@
+namespace self_update
+
+/// False for files that sit beside a program, and for packages or compression this package can't open.
+priv fn installable(lower: str) -> bool {
+    for ext in [
+        ".sha256", ".sha512", ".sha1", ".md5", ".sha256sum", ".sha512sum", ".sig", ".asc", ".minisig", ".sigstore",
+        ".pem", ".crt", ".sbom", ".json", ".jsonl", ".txt",
+        ".deb", ".rpm", ".apk", ".msi", ".pkg", ".dmg", ".zst", ".bz2", ".7z"
+    ] {
+        if lower.ends_with(ext) { return false }
+    }
+    true
+}
+
+priv fn letter(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Whether `word` stands on its own in `lower`, so `arm64` isn't found in `charm64`.
+/// `digits_after` also accepts a version stuck to the end, as in `macos14`.
+priv fn has_word(lower: str, word: str, digits_after: bool) -> bool {
+    let from: u64 = 0
+    loop {
+        let at = lower.find_from(word, from) catch { NotFound {} => return false }
+        let end = at + word.len()
+        let starts = at == 0 || !(letter(lower.byte(at - 1)) || digit(lower.byte(at - 1)))
+        let ends = end == lower.len() || !(letter(lower.byte(end)) || (digit(lower.byte(end)) && !digits_after))
+        if starts && ends { return true }
+        from = at + 1
+    }
+}
+
+priv fn names_platform(lower: str, p: Platform) -> bool {
+    let os = match p.os {
+        .MacOs => has_word(lower, "darwin", true) || has_word(lower, "macos", true)
+        .Linux => has_word(lower, "linux", true) && !has_word(lower, "android", true)
+        .Windows => has_word(lower, "windows", true)
+        .Wasm => false
+    }
+    let arch = match p.arch {
+        .Aarch64 => has_word(lower, "aarch64", false) || has_word(lower, "arm64", false)
+        .X86_64 => has_word(lower, "x86_64", false) || has_word(lower, "amd64", false) || has_word(lower, "x64", false)
+    }
+    os && arch
+}
+
+/// How well a Linux file fits the C library: 0 best, 1 usable, `.None` never.
+priv fn libc_rank(lower: str, libc: Libc) -> Option<u64> {
+    let musl = has_word(lower, "musl", false)
+    match libc {
+        .Gnu => .Some(if musl { 1 } else { 0 })
+        .Musl => if has_word(lower, "gnu", false) { .None } else if musl { .Some(0) } else { .Some(1) }
+    }
+}
+
+/// The best matches for the platform. More than one means the names don't settle it.
+priv fn platform_assets(release: Release, p: Platform) -> Vec<Asset> {
+    let triple = p.triple()
+    let exact: Vec<Asset> = []
+    let ranked: Vec<Vec<Asset>> = [[], []]
+    for a in release.assets {
+        let lower = std.text.ascii_lower_str(a.name)
+        if !installable(lower) { continue }
+        if has_word(lower, triple, false) {
+            exact.push(a.clone())
+            continue
+        }
+        if !names_platform(lower, p) { continue }
+        let rank = if p.os is .Linux { libc_rank(lower, p.libc) } else { Option<u64>.Some(0) }
+        if rank is .Some(i) { ranked[i].push(a.clone()) }
+    }
+    if !exact.is_empty() { return exact }
+    if !ranked[0].is_empty() { ranked[0].clone() } else { ranked[1].clone() }
+}
+
+priv fn variables(config: Config, release: Release) -> Vec<(str, str)> {
+    [("name", config.name.clone()), ("version", release.version.clone()), ("target", config.platform.triple())]
+}
+
+/// The one asset to install from `release`, or `.None` when it has nothing for this platform.
+priv fn match_asset(config: Config, release: Release) -> Option<Asset> fails { Error } {
+    let found: Vec<Asset> = []
+    match config.asset {
+        .Auto => found = platform_assets(release, config.platform)
+        .Named { pattern } => {
+            let name = expand(pattern, variables(config, release))?
+            for a in release.assets {
+                if a.name == name {
+                    found.push(a.clone())
+                    break
+                }
+            }
+        }
+    }
+    if found.is_empty() { return .None }
+    if found.len() > 1 {
+        fail .AssetAmbiguous { version: release.version.clone(), names: [a.name.clone() for a in found] }
+    }
+    let asset = found[0].clone()
+    if !safe_name(asset.name) { fail .UnsafeName(asset.name.clone()) }
+    if origin(asset.url) is .None { fail .BadListing("${asset.name} has no https address") }
+    .Some(asset)
+}

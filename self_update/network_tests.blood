@@ -1,52 +1,54 @@
 namespace self_update
 
-priv layer Fake: Http {
-    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
-        if binary { return Response { data: std.bytes.of_str("hello") } }
-        Response { data: std.bytes.of_str(r#"[{"tag_name":"v1.2.3","body":null,"assets":[{"name":"app-linux","url":"https://example.org/app"}]}]"#) }
+priv fn offline() -> Error { .Network { host: "test", reason: "offline" } }
+
+priv layer Fake: Fetch {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error } {
+        if accept == .Binary { return Response { data: std.bytes.of_str("hello") } }
+        Response { data: std.bytes.of_str(r#"[{"tag_name":"v1.2.3","body":null,"assets":[{"name":"app-x86_64-linux","url":"https://example.org/app"}]}]"#) }
     }
 }
 
 test "forge listing" {
     provide { Fake } {
-        let releases = list_releases(github("org", "repo"))?
+        let releases = list(org_repo(), 32)?.releases
         assert releases[0].version == "1.2.3"
     }
 }
 
 test "invalid native URL fails before connecting" {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), Native("") } {
-        assert (try download("file:///tmp/test", 50)) is .Err(.InvalidConfig)
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), Fetch.Anonymous } {
+        assert (try download("file:///tmp/test", 50)) is .Err(.InvalidConfig { .. })
     }
 }
 
-test "update and failed validation" {
+test "update installs once verified and otherwise leaves the program alone" {
     provide { std.sys.Host, Fake } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let dest = temp.join("app")?
-        let config = Config {
-            source: github("org", "repo"),
-            selection: Selection { current_version: "1.0.0", target: "linux" },
-            bin_name: "app", install_path: dest.clone(), show_output: false, no_confirm: true
+        let config = test_config(org_repo(), dest)
+        provide { Verifier.Unverified } {
+            let done = update(config)?
+            assert done is .Some(i) && i.version == "1.2.3" && i.path == dest && i.previous is .None
+            assert std.sys.Fs.read_text(dest)? == "hello" && (std.sys.Fs.stat(dest)?.mode & 64) != 0
+            config.current_version = "1.2.3"
+            assert update(config)? is .None
         }
-        let status = update(config)?
-        assert status.updated && status.version == "1.2.3"
-        assert std.sys.Fs.read_text(dest)? == "hello"
-        assert (std.sys.Fs.stat(dest)?.mode & 64) != 0
+        config.current_version = "1.0.0"
         std.sys.write_text(dest, "old")?
-        config.checksum = "sha256:00"
-        let rejected = try {
-            let _ = update(config)?
-            false
-        } catch { Error.ChecksumMismatch => true, e => fail e }
-        assert rejected
-        let r = check(config)? ?? Release { version: "" }
-        let asset = selected_asset(r, config.selection)?
-        config.require_digest = true
-        assert (try verified_download(config, r, asset)) is .Err(.ChecksumMissing)
-        assert (try download(asset.download_url, 2)) is .Err(.TooLarge)
-        assert std.sys.Fs.read_text(dest)? == "old"
+        provide { Verifier.Pinned("sha256:00") } {
+            assert (try update(config)) is .Err(.Untrusted { why: .Mismatch, .. })
+        }
+        assert std.sys.Fs.read_text(dest)? == "old" && std.sys.Fs.list(temp.path())?.len() == 1
+        assert (try download("https://example.org/app", 2)) is .Err(.TooLarge { .. })
+    }
+}
+
+test "check interval" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
         let interval = CheckInterval { stamp_path: temp.join("stamp")?, seconds: 600 }
         assert interval.should_check()?
         interval.record_check()?
@@ -58,9 +60,9 @@ test "update and failed validation" {
     }
 }
 
-priv layer Bucket: Http {
-    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
-        if origin(url)? != "https://bucket.example" { fail .Transport }
+priv layer Bucket: Fetch {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error } {
+        if origin(url) != .Some("https://bucket.example") { fail offline() }
         let data = if url.contains("continuation-token=") {
             "<ListBucketResult><Contents><Key>app-v1.2.0-x86_64-unknown-linux-gnu</Key></Contents></ListBucketResult>"
         } else {
@@ -72,151 +74,57 @@ priv layer Bucket: Http {
 
 test "S3 variants across pages" {
     provide { Bucket } {
-        let releases = list_releases(s3("https://bucket.example", ""))?
+        let releases = list(.S3 { bucket_url: "https://bucket.example" }, 32)?.releases
         assert releases.len() == 1 && releases[0].assets.len() == 2
-        let target = "x86_64-unknown-linux-gnu"
-        let asset = selected_asset(releases[0], Selection { target: target.clone(), current_version: "1.0.0" })?
-        assert asset.name.contains(target)
+        let asset = match_asset(test_config(org_repo(), "/opt/app"), releases[0])?
+        assert asset is .Some(a) && a.name.contains(LINUX.triple())
     }
 }
 
 test "HTTP throttling and page metadata" {
     let headers = http.ClientHeaders.new()
     headers.set("X-RateLimit-Remaining", "0")?
-    assert (try response(http.ClientResponse { status: 403, headers: headers })) is .Err(.RateLimited)
-    assert (try response(http.ClientResponse { status: 403 })) is .Err(.Http(403))
+    assert (try response(http.ClientResponse { status: 403, headers: headers })) is .Err(.RateLimited(.None))
+    assert (try response(http.ClientResponse { status: 403 })) is .Err(.HttpStatus { status: 403, .. })
     let retry = http.ClientHeaders.new()
     retry.set("Retry-After", "60")?
-    assert (try response(http.ClientResponse { status: 403, headers: retry })) is .Err(.RateLimited)
-    assert (try response(http.ClientResponse { status: 429 })) is .Err(.RateLimited)
+    assert (try response(http.ClientResponse { status: 403, headers: retry })) is .Err(.RateLimited(.Some(60)))
+    assert (try response(http.ClientResponse { status: 429 })) is .Err(.RateLimited(.None))
     let links = http.ClientHeaders.new()
     links.append("Link", "<url>; rel=\"prev\"")?
-    assert response(http.ClientResponse { status: 200, headers: links.clone() })?.has_next == .Some(false)
+    assert response(http.ClientResponse { status: 200, headers: links.clone() })?.next is .None
     links.append("link", "<url>; rel=\"next\"")?
-    assert response(http.ClientResponse { status: 200, headers: links })?.has_next == .Some(true)
+    assert response(http.ClientResponse { status: 200, headers: links })?.next == .Some("url")
 }
 
-priv layer Compressed: Http {
-    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
-        if binary { return Response { data: std.compress.gzip.compress("hello") } }
-        Response { data: std.bytes.of_str(r#"[{"tag_name":"v1.2.3","assets":[{"name":"app-linux.gz","url":"https://example.org/app.gz"}]}]"#) }
-    }
-}
-
-priv fn gzip_header(data: [u8]) -> bool {
-    data.len >= 2 && data[0] == 31 && data[1] == 139
-}
-
-priv fn hello_binary(data: [u8]) -> bool {
-    (std.text.from_utf8_slice(data) ?? "") == "hello"
-}
-
-test "separate archive and binary hooks" {
-    provide { std.sys.Host, Compressed } {
-        let temp = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move temp)
-        let path = temp.join("app")?
-        std.sys.write_text(path, "old")?
-        let config = Config {
-            source: github("org", "repo"), install_path: path.clone(), bin_name: "app",
-            selection: Selection { current_version: "1.0.0", target: "linux" },
-            no_confirm: true, show_output: false, verify_archive: .Some(gzip_header), verify: .Some(gzip_header)
-        }
-        let rejected = try {
-            let _ = update(config)?
-            false
-        } catch { Error.VerificationFailed => true, e => fail e }
-        assert rejected && std.sys.Fs.read_text(path)? == "old"
-        config.verify = .Some(hello_binary)
-        assert update(config)?.updated
-        assert std.sys.Fs.read_text(path)? == "hello"
-    }
-}
-
-priv layer Sums: Http {
-    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
-        Response { data: std.bytes.of_str(if url == "sums" { "oversized" } else { "ok" }) }
-    }
-}
-
-test "sidecar cap and payload selection" {
-    provide { Sums } {
-        let sidecar = ReleaseAsset { name: "app-linux.sha256", download_url: "sums" }
-        let payload = ReleaseAsset { name: "app-linux", download_url: "app" }
-        let r = Release { version: "1.2.0", assets: [sidecar.clone(), payload.clone()] }
-        let config = Config {
-            source: github("a", "b"), selection: Selection { current_version: "1.0.0", target: "linux" },
-            bin_name: "app", install_path: "/opt/app", sums_asset: sidecar.name.clone(), max_download_size: 3
-        }
-        assert (try verified_download(config, r, payload)) is .Err(.TooLarge)
-        assert selected_asset(r, config.selection)?.name == "app-linux"
-        config.selection.asset_name = "missing"
-        assert (try selected_asset(r, config.selection)) is .Err(.AssetMissing)
-        config.selection.asset_name = "app-linux"
-        assert selected_asset(r, config.selection)?.name == "app-linux"
-    }
-}
-
-priv layer Pages: Http {
-    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
-        let first = url == "https://host/api/v1/repos/org/repo/releases?limit=50&page=1"
-        if !first && url != "https://host/api/v1/repos/org/repo/releases?limit=50&page=2" { fail .Transport }
+priv layer Pages: Fetch {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error } {
+        let start = "https://host/api/v1/repos/org/repo/releases?limit=50&page="
+        let first = url == "${start}1"
+        if !first && url != "${start}2" { fail offline() }
         let data = std.bytes.of_str(r#"[{"tag_name":"v1.0.0","assets":[{"name":"x","browser_download_url":"https://host/x"}]}]"#)
-        Response { data: data, has_next: .Some(first) }
+        Response { data: data, next: if first { .Some("${start}2") } else { .None } }
     }
 }
 
 test "Gitea short first page and page limit" {
     provide { Pages } {
-        let source = gitea("https://host", "org", "repo")
-        let releases = list_releases(source)?
-        assert releases.len() == 2 && releases[1].assets[0].download_url == "https://host/x"
-        source.max_pages = 1
-        assert (try list_releases(source)) is .Err(.PageLimit)
+        let source: Source = .Gitea { server: "https://host", owner: "org", repo: "repo" }
+        let releases = list(source, 32)?.releases
+        assert releases.len() == 2 && releases[1].assets[0].url == "https://host/x"
+        let cut = list(source, 1)?
+        assert cut.truncated && cut.releases.len() == 1
     }
 }
 
-test "prompt origin excludes credentials" {
-    assert origin("https://host/path?token=private#x")? == "https://host"
-    assert (try origin("https://user:pass@host/path")) is .Err(.InvalidConfig)
+test "origins exclude credentials" {
+    assert origin("https://host/path?token=private#x") == .Some("https://host")
+    assert host_of("https://host/path?token=private#x") == "host"
+    assert origin("https://user:pass@host/path") is .None
 }
 
-priv layer Interactive(move allowed: bool): Http {
-    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
-        if binary {
-            if !allowed { fail .Transport }
-            return Response { data: std.bytes.of_str("new") }
-        }
-        Response { data: std.bytes.of_str(r#"[{"tag_name":"v1.1.0","assets":[{"name":"app-linux","url":"https://host/app?token=secret"}]}]"#) }
-    }
-}
-
-test "prompt rejects EOF and no before downloading and accepts yes" {
-    provide { std.sys.Host } {
-        let temp = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close_quiet(move temp)
-        let path = temp.join("app")?
-        std.sys.write_text(path, "old")?
-        let config = Config {
-            source: github("org", "repo"), install_path: path.clone(), bin_name: "app",
-            selection: Selection { current_version: "1.0.0", target: "linux" }
-        }
-        provide { std.sys.Stdio.Capture, Interactive(false) } {
-            for answer in ["", "no\n", "yesterday\n"] {
-                std.sys.Stdio.Capture.feed_text(answer)
-                let denied = try {
-                    let _ = update(config)?
-                    false
-                } catch { Error.Declined => true, e => fail e }
-                assert denied && std.sys.Fs.read_text(path)? == "old"
-            }
-            assert !std.sys.Stdio.Capture.stdout_text()?.contains("secret")
-        }
-        provide { std.sys.Stdio.Capture, Interactive(true) } {
-            std.sys.Stdio.Capture.feed_text("Yes\n")
-            assert update(config)?.updated && std.sys.Fs.read_text(path)? == "new"
-        }
-    }
+priv fn api_token(token: str) -> Option<Credentials> {
+    .Some(Credentials { origin: "https://api.example", token: token.clone() })
 }
 
 priv fn redirect(path: str, location: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
@@ -226,15 +134,14 @@ priv fn redirect(path: str, location: str) needs { http.ClientStubCtrl } fails {
 }
 
 test "native redirects keep binary bytes and strip cross-origin credentials" {
-    let env = std.sys.EnvMap.from([("SELF_UPDATE_TOKEN", "example-token")])?
-    provide { std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         redirect("/start", "/next")?
         redirect("/next", "https://cdn.example/app?sig=abcd")?
         let bytes: Vec<u8> = [0, 255, 128, 10]
         http.ClientStubCtrl.on_bytes(.Get, .Target("/app?sig=abcd"), 200, bytes.clone())
-        let req = request("https://api.example/start", true, 4, "https://api.example")?
+        let req = request("https://api.example/start", .Binary, 4, api_token("example-token"))?
         assert req.timeout == http.ClientTimeout { connect_ms: 0, headers_ms: 0, idle_ms: 0, total_ms: 300_000 }
-        provide { Native("https://api.example") } {
+        provide { Fetch.Bearer("https://api.example", "example-token") } {
             assert download("https://api.example/start", 4)? == bytes
         }
         let requests = http.ClientStubCtrl.requests()
@@ -245,38 +152,39 @@ test "native redirects keep binary bytes and strip cross-origin credentials" {
         assert requests[2].headers.get("Accept") == .Some("application/octet-stream")
         assert requests[2].headers.get("User-Agent") == .Some("blood-self-update")
         assert requests[2].max_response_bytes == 4
-        let other = request("https://api.example:8443/asset", true, 4, "https://api.example")?
+        let other = request("https://api.example:8443/asset", .Binary, 4, api_token("example-token"))?
         assert !other.headers.contains("Authorization")
         assert http.ClientStubCtrl.open_body_count() == 0
     }
 }
 
 test "native failures enforce HTTPS, byte and redirect limits" {
-    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         let url = "https://example.org/data"
-        assert (try request(url, false, 0, "")) is .Err(.InvalidConfig)
-        assert (try request(url, false, 2, "https://example.org")) is .Err(.InvalidConfig)
-        let req = request(url, false, 2, "")?
+        let req = request(url, .Listing, 2, .None)?
         http.ClientStubCtrl.on_get("/data", 200, "too big")
-        assert (try send(req)) is .Err(.TooLarge)
+        assert (try send(req)) is .Err(.TooLarge { .. })
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.clear_requests()
         redirect("/data", "http://example.org/plain")?
-        assert (try send(req)) is .Err(.Transport)
+        assert (try send(req)) is .Err(.Network { .. })
         assert http.ClientStubCtrl.request_count() == 1
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.clear_requests()
         redirect("/data", "/data")?
-        assert (try send(req)) is .Err(.Transport)
+        assert (try send(req)) is .Err(.Network { .. })
         assert http.ClientStubCtrl.request_count() == 9
         assert http.ClientStubCtrl.open_body_count() == 0
     }
 }
 
-test "native token rejects header injection" {
-    let env = std.sys.EnvMap.from([("SELF_UPDATE_TOKEN", "token\r\nExtra: value")])?
-    provide { std.sys.Env.Fixed(move env) } {
-        assert (try request("https://host/path", true, 64, "https://host")) is .Err(.InvalidConfig)
+test "tokens and their origin are checked before anything is sent" {
+    for token in ["token\r\nExtra: value", "", " "] {
+        assert (try request("https://api.example/path", .Binary, 64, api_token(token))) is .Err(.InvalidConfig { .. })
+    }
+    for server in ["https://api.example/", "http://api.example", "api.example", ""] {
+        let credentials = Credentials { origin: server.clone(), token: "token" }
+        assert (try request("https://api.example/path", .Binary, 64, .Some(credentials))) is .Err(.InvalidConfig { .. })
     }
 }
 
@@ -287,29 +195,29 @@ priv fn first_page(link: str) needs { http.ClientStubCtrl } fails { http.Invalid
 }
 
 test "forge follows same-origin cursor and rejects foreign links" {
-    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Clock.Fixed, http.Client.Stub(.empty()), Native("") } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
         first_page(r#"<https://api.github.com/prev>; rel="prev", <?after=abc%2Fdef&limit=5>; rel="next""#)?
         http.ClientStubCtrl.on(.Get, .Target("/repos/a/b/releases?after=abc%2Fdef&limit=5"), 200, r#"[{"tag_name":"v1.0.1","assets":[]}]"#)
-        assert list_releases(github("a", "b"))?.len() == 1
+        assert list(.Github { owner: "a", repo: "b" }, 32)?.releases.len() == 1
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.clear_requests()
         first_page("<https://other.example/list>; rel=next")?
-        assert (try list_releases(github("a", "b"))) is .Err(.InvalidResponse)
+        assert (try list(.Github { owner: "a", repo: "b" }, 32)) is .Err(.BadListing { .. })
         assert http.ClientStubCtrl.request_count() == 1
     }
 }
 
 test "redirected manifest uses final directory" {
-    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Clock.Fixed, http.Client.Stub(.empty()), Native("") } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
         redirect("/old", "https://cdn.example/new/list.json")?
         http.ClientStubCtrl.on_get("/new/list.json", 200, r#"{"schema":1,"releases":[{"version":"1.0.0","assets":[{"name":"tool","url":"tool"}]}]}"#)
-        let releases = list_releases(manifest("https://example.org/old"))?
-        assert releases[0].assets[0].download_url == "https://cdn.example/new/tool"
+        let releases = list(.Manifest("https://example.org/old"), 32)?.releases
+        assert releases[0].assets[0].url == "https://cdn.example/new/tool"
     }
 }
 
 test "redirected listing uses final path but pins configured origin" {
-    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()), std.sys.Clock.Fixed, http.Client.Stub(.empty()), Native("") } {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
         for host in ["api.github.com", "other.example"] {
             http.ClientStubCtrl.clear_routes()
             redirect("/repos/a/b/releases", "https://$host/new/releases")?
@@ -318,9 +226,9 @@ test "redirected listing uses final path but pins configured origin" {
             http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Target("/new/releases"), 200, move headers, std.bytes.of_str("[]")))
             http.ClientStubCtrl.on(.Get, .Target("/new/releases?cursor=2"), 200, r#"[{"tag_name":"v1.0.1","assets":[]}]"#)
             if host == "api.github.com" {
-                assert list_releases(github("a", "b"))?.len() == 1
+                assert list(.Github { owner: "a", repo: "b" }, 32)?.releases.len() == 1
             } else {
-                assert (try list_releases(github("a", "b"))) is .Err(.InvalidResponse)
+                assert (try list(.Github { owner: "a", repo: "b" }, 32)) is .Err(.BadListing { .. })
             }
         }
     }

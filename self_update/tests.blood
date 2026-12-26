@@ -1,50 +1,185 @@
 namespace self_update
 
-test "version ordering and compatibility" {
-    assert version.bump_is_compatible("0.2.1", "0.2.2")?
-    assert !version.bump_is_compatible("0.2.1", "0.3.0")?
-    assert version.bump_is_compatible("2.0.0-alpha.2", "2.0.0-alpha.10")?
-    let q = Selection { current_version: "1.0.0", target: "a" }
-    let r = choose_latest_release([Release { version: "2.0.0" }, Release { version: "1.2.0" }], q)?
-    assert r is .Some(_)
+const LINUX: Platform = Platform { os: .Linux, arch: .X86_64 }
+
+priv fn test_config(source: Source, path: str) -> Config {
+    Config {
+        name: "app", current_version: "1.0.0", source: source.clone(), platform: LINUX,
+        destination: .File { path: path.clone() }
+    }
 }
 
-test "compatible preference, latest, pin and no-op" {
-    let query = Selection { current_version: "1.0.0", target: "x86_64-unknown-linux-gnu" }
-    let releases: Vec<Release> = [Release { version: "garbage" }, Release { version: "2.0.0" }, Release { version: "1.2.0" }]
-    let compatible = choose_latest_release(releases, query)? ?? Release { version: "" }
-    assert compatible.version == "1.2.0"
-    query.strategy = .Latest
-    let latest = choose_latest_release(releases, query)? ?? Release { version: "" }
-    assert latest.version == "2.0.0"
-    query.current_version = "2.0.0"
-    assert choose_latest_release(releases, query)? is .None
-    query.target_version = "v1.2.0"
-    let pinned = choose_latest_release(releases, query)? ?? Release { version: "" }
-    assert pinned.version == "1.2.0"
-    assert version.bump_is_major("1.0.0", "2.0.0")?
-    assert version.bump_is_minor("1.0.0", "1.2.0")?
-    assert version.bump_is_patch("1.0.0", "1.0.1")?
-    assert version.bump_is_greater("1.0.0", "1.0.0+2")?
+priv fn org_repo() -> Source { .Github { owner: "org", repo: "repo" } }
+
+priv fn asset(name: str) -> Asset { Asset { name: name.clone(), url: "https://host/$name" } }
+
+/// A release with a file for LINUX.
+priv fn release(version: str) -> Release { Release { version: version.clone(), assets: [asset("app-x86_64-linux")] } }
+
+/// The version chosen from `releases`, then each skipped one with its reason.
+priv fn chosen(releases: Vec<Release>, config: Config) -> str fails { Error } {
+    let found = choose(config, Listing { releases: releases.clone() })?
+    let text = if found.update is .Some(plan) { plan.release.version.clone() } else { "none" }
+    for s in found.skipped {
+        let why = match s.why {
+            .Major => "major"
+            .Prerelease => "pre"
+            .NoAsset => "no asset"
+        }
+        text.push(", ${s.version} $why")
+    }
+    text
 }
 
-test "target and identifier fallback order" {
-    let r = Release { version: "1.0.0", assets: [
-        ReleaseAsset { name: "app-any", download_url: "1" },
-        ReleaseAsset { name: "app-x86_64-linux", download_url: "2" },
-        ReleaseAsset { name: "app-x86_64-unknown-linux-gnu", download_url: "3" }
+priv fn names(found: Vec<Asset>) -> str { std.text.join([a.name.clone() for a in found], " ") }
+
+/// The names left of a space-separated list.
+priv fn matched(list: str, platform: Platform) -> str {
+    names(platform_assets(Release { version: "1.0.0", assets: [asset(name) for name in list.split(" ")] }, platform))
+}
+
+test "compatible versions" {
+    let cases: Vec<(str, str, bool)> = [
+        ("0.2.1", "0.2.2", true), ("0.2.1", "0.3.0", false), ("1.2.0", "1.3.0", true), ("1.2.0", "2.0.0", false),
+        ("1.2.0", "1.1.9", false), ("2.0.0-alpha.2", "2.0.0-alpha.10", true), ("2.0.0-alpha.2", "2.0.0", true),
+        ("0.2.0-alpha.1", "0.9.0", false)
+    ]
+    for c in cases { assert is_compatible(semver.Version.parse(c.0)?, semver.Version.parse(c.1)?) == c.2 }
+}
+
+test "upgrade policy reports what it passes over" {
+    let config = test_config(org_repo(), "/opt/app")
+    let releases: Vec<Release> = [release("garbage"), release("2.0.0"), release("1.2.0"), release("1.1.0"), release("0.9.0")]
+    assert chosen(releases, config)? == "1.2.0, 2.0.0 major"
+    assert chosen([release("2.0.0")], config)? == "none, 2.0.0 major"
+    config.upgrade = .Major
+    assert chosen(releases, config)? == "2.0.0"
+    config.current_version = "2.0.0"
+    assert chosen(releases, config)? == "none"
+    config.current_version = "one"
+    assert (try chosen(releases, config)) is .Err(.InvalidConfig { .. })
+}
+
+test "exact version" {
+    let config = test_config(org_repo(), "/opt/app")
+    let releases: Vec<Release> = [release("2.0.0"), release("1.0.0"), release("0.9.0-beta"), Release { version: "0.8.0" }]
+    config.upgrade = .Exact("v0.9.0-beta")
+    assert chosen(releases, config)? == "0.9.0-beta"
+    config.upgrade = .Exact("1.0.0")
+    assert chosen(releases, config)? == "none"
+    config.upgrade = .Exact("0.8.0")
+    assert (try chosen(releases, config)) is .Err(.AssetMissing { .. })
+    config.upgrade = .Exact("newest")
+    assert (try chosen(releases, config)) is .Err(.InvalidConfig { .. })
+    config.upgrade = .Exact("3.0.0")
+    assert (try choose(config, Listing { releases: releases.clone() })) is .Err(.ReleaseMissing { .. })
+    assert (try choose(config, Listing { releases: releases.clone(), truncated: true })) is .Err(.BadListing { .. })
+}
+
+test "prereleases are opt in" {
+    let config = test_config(org_repo(), "/opt/app")
+    let releases: Vec<Release> = [release("1.1.0-beta"), Release { prerelease: true, ..release("1.2.0") }]
+    assert chosen(releases, config)? == "none, 1.2.0 pre, 1.1.0-beta pre"
+    releases.push(release("1.0.1"))
+    assert chosen(releases, config)? == "1.0.1, 1.2.0 pre, 1.1.0-beta pre"
+    config.prereleases = true
+    assert chosen(releases, config)? == "1.2.0"
+    config.prereleases = false
+    config.current_version = "1.1.0-beta"
+    assert chosen([release("1.1.0")], config)? == "1.1.0"
+}
+
+test "a release without a file for this platform does not block an older one" {
+    let config = test_config(org_repo(), "/opt/app")
+    let mac = Release { version: "1.3.0", assets: [asset("app-macos-arm64")] }
+    assert chosen([mac.clone(), release("1.2.0")], config)? == "1.2.0, 1.3.0 no asset"
+    assert chosen([mac], config)? == "none, 1.3.0 no asset"
+}
+
+test "a truncated listing says so" {
+    let found = choose(test_config(org_repo(), "/opt/app"), Listing { releases: [release("1.1.0")], truncated: true })?
+    assert found.truncated && found.update is .Some(_)
+}
+
+test "bucket listings are filtered by program" {
+    let config = test_config(.S3 { bucket_url: "https://bucket.example" }, "/opt/app")
+    let other = Release { name: "other", ..release("1.9.0") }
+    assert chosen([other, Release { name: "app", ..release("1.1.0") }], config)? == "1.1.0"
+}
+
+test "asset names match by part, alias and case" {
+    let mac = Platform { os: .MacOs, arch: .Aarch64 }
+    for file in ["app-aarch64-apple-darwin.tar.gz", "app_Darwin_arm64.tar.gz", "app-1.0.0-macos-arm64.zip", "App.macOS14.ARM64"] {
+        assert matched(file, mac) == file
+        assert matched(file, LINUX) == ""
+    }
+    for file in ["app_Linux_x86_64", "app-linux-amd64.tar.gz", "app-linux-x64", "app-x86_64-unknown-linux-musl"] {
+        assert matched(file, LINUX) == file
+        assert matched(file, mac) == ""
+    }
+    // Words inside other words, the wrong system, and files that can't be installed.
+    for file in ["app", "app-linux", "app-macos-charm64", "app-macos-arm64ec", "app-ios-arm64", "app-macos-arm64.dmg", "app-macos-arm64.sha256"] {
+        assert matched(file, mac) == ""
+    }
+    assert matched("app-aarch64-linux-android app-linux-arm64", Platform { os: .Linux, arch: .Aarch64 }) == "app-linux-arm64"
+}
+
+test "exact target beats aliases, and Linux C libraries are not mixed up" {
+    let gnu = "app-x86_64-unknown-linux-gnu"
+    let musl = "app-x86_64-unknown-linux-musl"
+    let plain = "app-linux-x86_64"
+    let on_musl = Platform { libc: .Musl, ..LINUX }
+    assert matched("$plain $gnu $musl", LINUX) == gnu
+    assert matched("$plain $musl", LINUX) == plain
+    assert matched(musl, LINUX) == musl
+    assert matched("$plain $gnu $musl", on_musl) == musl
+    assert matched("$plain app-linux-x64-musl", on_musl) == "app-linux-x64-musl"
+    assert matched("$plain $gnu", on_musl) == plain
+    assert matched("$gnu app-linux-amd64-gnu", on_musl) == ""
+}
+
+test "several equally good assets are an error that names them" {
+    let config = test_config(org_repo(), "/opt/app")
+    let r = Release { version: "1.2.0", assets: [asset("app-linux-x64.zip"), asset("app-linux-x64.tar.gz"), asset("app-linux-x64.deb")] }
+    let result = try match_asset(config, r)
+    assert result is .Err(.AssetAmbiguous { .. })
+    if result is .Err(e) { assert "$e".ends_with("2 files for this platform: app-linux-x64.zip, app-linux-x64.tar.gz") }
+}
+
+test "platform names" {
+    assert LINUX.triple() == "x86_64-unknown-linux-gnu"
+    assert Platform { libc: .Musl, ..LINUX }.triple() == "x86_64-unknown-linux-musl"
+    assert Platform { os: .MacOs, arch: .Aarch64 }.triple() == "aarch64-apple-darwin"
+    assert Platform { os: .Windows, arch: .X86_64 }.triple() == "x86_64-pc-windows-msvc"
+}
+
+test "named asset pattern" {
+    let config = test_config(org_repo(), "/opt/app")
+    config.asset = .Named("{{ name }}-{{ version }}-{{ target }}.zip")
+    let r = Release { version: "1.2.0", assets: [
+        asset("app-1.2.0-x86_64-unknown-linux-gnu.tar.gz"), asset("app-1.2.0-x86_64-unknown-linux-gnu.zip")
     ] }
-    let empty = ReleaseAsset { name: "", download_url: "" }
-    assert (r.asset_for("x86_64-unknown-linux-gnu", "app") ?? empty).download_url == "3"
-    assert (r.asset_for("x86_64-unknown-linux-musl", "app") ?? empty).download_url == "2"
-    assert (r.asset_for("arm", "app") ?? empty).download_url == "1"
-    assert r.asset_for("arm", "") is .None
+    let found = match_asset(config, r)?
+    assert found is .Some(a) && a.name.ends_with(".zip")
+    config.asset = .Named("{{ bin }}")
+    assert (try match_asset(config, r)) is .Err(.InvalidConfig { .. })
+    config.asset = .Named("other")
+    assert match_asset(config, r)? is .None
+    config.asset = .Named("plain")
+    assert (try match_asset(config, Release { version: "1.2.0", assets: [Asset { name: "plain", url: "http://host/plain" }] })) is .Err(.BadListing { .. })
+    config.asset = .Named("a/b")
+    assert (try match_asset(config, Release { version: "1.2.0", assets: [asset("a/b")] })) is .Err(.UnsafeName { .. })
 }
 
-test "stable selection excludes both semver and forge prereleases" {
-    let query = Selection { current_version: "1.0.0", target: "linux", include_prereleases: false }
-    let releases: Vec<Release> = [Release { version: "1.1.0-beta" }, Release { version: "1.2.0", prerelease: true }]
-    assert choose_latest_release(releases, query)? is .None
-    releases.push(Release { version: "1.0.1" })
-    assert (choose_latest_release(releases, query)? ?? Release { version: "" }).version == "1.0.1"
+test "errors read as one line without URLs or unsafe names" {
+    let cases: Vec<(Error, str)> = [
+        (.HttpStatus { host: "example.org", status: 404 }, "example.org answered HTTP 404"),
+        (.RateLimited(.Some(60)), "rate limited by the release server, retry in 60 seconds"),
+        (.Untrusted { asset: "app", why: .Mismatch }, "app failed verification: the checksum or signature is wrong"),
+        (.UnsafeName("a\nb"), "unsafe file name")
+    ]
+    for item in cases {
+        let error = item.0.clone()
+        assert "$error" == item.1
+    }
 }

@@ -1,0 +1,85 @@
+namespace self_update
+
+/// Answers each address with the text after it.
+priv layer Files(move files: Vec<(str, Vec<u8>)>): Fetch {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error } {
+        for item in files { if item.0 == url { return Response { data: item.1.clone() } } }
+        fail offline()
+    }
+}
+
+/// `app` with two companions, all under https://host/.
+priv fn signed_release() -> Release {
+    Release { version: "1.2.0", assets: [asset("app"), asset("app.sig"), asset("app-1.2.0.sums")] }
+}
+
+priv const HELLO: str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+priv fn refused(data: str) -> Option<Distrust> needs { Verifier } fails { Error } {
+    try { Verifier.verify(signed_release(), asset("app"), data)?; .None } catch {
+        Error.Untrusted { why, .. } => .Some(why)
+        e => fail e
+    }
+}
+
+test "listed and pinned digests" {
+    provide { Verifier.Pinned("sha256:$HELLO") } {
+        assert refused("hello")? is .None
+        assert refused("other")? is .Some(.Mismatch)
+    }
+    provide { Verifier.Pinned("md5:00") } { assert refused("hello")? is .Some(.Unsupported) }
+    provide { Verifier.ListedDigest } {
+        assert refused("hello")? is .Some(.Missing)
+        let listed = Asset { digest: .Some("sha256:$HELLO"), ..asset("app") }
+        Verifier.verify(signed_release(), listed, "hello")?
+        assert (try Verifier.verify(signed_release(), listed, "other")) is .Err(.Untrusted { why: .Mismatch, .. })
+    }
+    provide { Verifier.Unverified } { assert refused("anything")? is .None }
+}
+
+test "checksum file by pattern" {
+    provide { Files([("https://host/app-1.2.0.sums", std.bytes.of_str("$HELLO  app\n"))]) } {
+        provide { Verifier.SumsFile("{{ asset }}-{{ version }}.sums") } {
+            assert refused("hello")? is .None
+            assert refused("other")? is .Some(.Mismatch)
+            assert (try Verifier.verify(signed_release(), asset("tool"), "hello")) is .Err(.Untrusted { why: .Missing, .. })
+        }
+        provide { Verifier.SumsFile("SHA256SUMS") } { assert refused("hello")? is .Some(.Missing) }
+        provide { Verifier.SumsFile("{{ asset }}") } { assert (try refused("hello")) is .Err(.InvalidConfig { .. }) }
+        provide { Verifier.SumsFile("{{ name }}.sums") } { assert (try refused("hello")) is .Err(.InvalidConfig { .. }) }
+    }
+}
+
+test "detached Ed25519 signature" {
+    let seed: [u8; 32] = [7; 32]
+    let key = std.crypto.ed25519_public(seed)
+    let other = std.crypto.ed25519_public([9; 32])
+    let signature = std.crypto.ed25519_sign(seed, std.bytes.of_str("hello"))
+    provide { Files([("https://host/app.sig", signature)]) } {
+        provide { Verifier.Ed25519(key, ".sig") } {
+            assert refused("hello")? is .None
+            assert refused("other")? is .Some(.Mismatch)
+        }
+        provide { Verifier.Ed25519(other, ".sig") } { assert refused("hello")? is .Some(.Mismatch) }
+        provide { Verifier.Ed25519(key, ".minisig") } { assert refused("hello")? is .Some(.Missing) }
+    }
+    provide { Files([("https://host/app.sig", std.bytes.of_str("short"))]), Verifier.Ed25519(key, ".sig") } {
+        assert refused("hello")? is .Some(.Unsupported)
+    }
+}
+
+/// A caller's own rule on top of another verifier.
+priv layer AtLeast(move size: u64): Verifier needs { Verifier } {
+    fn verify(release: Release, asset: Asset, data: [u8]) fails { Error } {
+        Verifier.verify(release, asset, data)?
+        if data.len < size { fail .Untrusted { asset: asset.name.clone(), why: .Rejected("too small") } }
+    }
+}
+
+test "verifiers stack" {
+    provide { Verifier.Pinned("sha256:$HELLO"), AtLeast(5) } {
+        assert refused("hello")? is .None
+        assert refused("other")? is .Some(.Mismatch)
+    }
+    provide { Verifier.Pinned("sha256:$HELLO"), AtLeast(6) } { assert refused("hello")? is .Some(.Rejected { .. }) }
+}

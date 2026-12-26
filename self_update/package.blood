@@ -1,6 +1,6 @@
 Package {
     name: "self_update"
-    version: "0.1.0"
+    version: "0.2.0"
     ffi: Ffi {}
     deps: [
         Dep { name: "semver", source: .Blood }

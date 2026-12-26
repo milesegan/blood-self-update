@@ -1,0 +1,277 @@
+# API design for 0.2
+
+Status: built. The README covers how to use it, and this file records why it looks this way.
+
+## What a caller writes
+
+```blood
+let config = self_update.Config {
+    name: "demo"
+    current_version: "1.0.0"
+    source: .Github { owner: "owner", repo: "project" }
+    platform: self_update.Platform.host()?
+    destination: .File { path: "/opt/demo/bin/demo" }
+}
+
+let found = self_update.check(config)?
+let .Some(plan) = found.update else { return }
+// Show plan.release.version and ask, log, or just continue.
+let done = plan.download()?.install()?
+```
+
+`self_update.update(config)?` does the same without stopping. It never prompts or prints.
+
+`main` chooses how to fetch and what to trust:
+
+```blood
+provide {
+    std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
+    self_update.Fetch.Anonymous,
+    self_update.Verifier.Zipsign([self_update.verifying_key(PUBLIC_KEY)?])
+} { .. }
+```
+
+## Rules behind the design
+
+1. **Data is a value, open behaviour is a service.** Sources, platforms and destinations are
+   enums or structs, so they can come from a config file. Fetching and verification are
+   services, so any package can supply its own.
+2. **Trust has no default.** Leaving out a `Verifier` is a compile error. Skipping
+   verification means writing `Verifier.Unverified` where a reviewer will see it.
+3. **Only verified bytes can be installed.** `Verified` has private fields, so only
+   `Plan.download` can make one. `install` consumes it.
+4. **Nothing is passed over silently.** `check` reports newer releases it did not choose.
+5. **One error type.** Everything in the update path fails with `self_update.Error`, so
+   `catch { e => "$e" }` always works there. `restart` and `CheckInterval` keep their own.
+6. **Numbers are refined, strings are not.** Limits are `std.NonZeroU64`, so a zero literal is a
+   compile error and the runtime checks are gone. In Blood 0.0.23 a refined `str` can't be proved
+   from a literal and has no `.check`, only a constructor that traps. Paths, names and addresses
+   often come from config files, so they stay `str` and fail with `InvalidConfig`.
+
+## Pipeline
+
+```blood
+pub fn list(source: Source, pages: std.NonZeroU64) -> Listing needs { Fetch } fails { Error }
+pub fn choose(config: Config, listing: Listing) -> Check fails { Error }
+pub fn check(config: Config) -> Check needs { Fetch } fails { Error }
+
+pub fn Plan.download(move plan: Plan) -> Verified needs { Fetch, Verifier } fails { Error }
+pub fn Verified.install(move v: Verified) -> Installed needs { std.sys.Fs } fails { Error }
+
+// `install` in two halves, to inspect the new version first.
+pub fn Verified.stage(move v: Verified) -> Staged needs { std.sys.Fs } fails { Error }
+pub fn Staged.path(s: Staged) -> str
+pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs } fails { Error }
+pub fn Staged.discard(move s: Staged) needs { std.sys.Fs }
+
+pub fn update(config: Config) -> Option<Installed> needs { Fetch, Verifier, std.sys.Fs } fails { Error }
+pub fn can_replace(destination: Destination) -> bool needs { std.sys.Fs }
+pub fn rollback(destination: Destination) needs { std.sys.Fs } fails { Error }
+
+pub struct Check { pub update: Option<Plan>, pub skipped: Vec<Skipped>, pub truncated: bool }
+pub struct Skipped { pub version: str, pub why: Skip }
+pub enum Skip { Major, Prerelease, NoAsset }
+pub struct Installed { pub version: str, pub path: str, pub previous: Option<str> }
+```
+
+`check` is `list` followed by `choose`. `choose` does no I/O, so a custom source only has to
+build a `Listing`, and selection tests need no fake server.
+
+`install` unpacks and checks everything before it touches the destination. `Staged` is linear, so
+forgetting to commit or discard one is a compile error. Checks such as `codesign` go between.
+
+## Configuration
+
+```blood
+pub struct Config {
+    pub name: str
+    pub current_version: str
+    pub source: Source
+    pub platform: Platform
+    pub destination: Destination
+    pub upgrade: Upgrade = Upgrade.Compatible
+    pub prereleases: bool = false
+    pub asset: AssetName = AssetName.Auto
+    pub keep_previous: bool = true
+    pub limits: Limits = Limits {}
+}
+
+pub enum Source {
+    Github { owner: str, repo: str, tag_prefix: str = "", api: str = "https://api.github.com" }
+    Gitlab { project: str, tag_prefix: str = "", server: str = "https://gitlab.com" }
+    Gitea { server: str, owner: str, repo: str, tag_prefix: str = "" }
+    Gitee { owner: str, repo: str, tag_prefix: str = "" }
+    S3 { bucket_url: str, key_prefix: str = "" }
+    Manifest { url: str }
+}
+
+pub enum Upgrade { Compatible, Major, Exact { version: str } }
+pub enum AssetName { Auto, Named { pattern: str } }
+
+pub enum Destination {
+    File { path: str, member: str = "{{ name }}", executable: bool = true }
+    Tree { path: str, files: Vec<Mapping> }
+    Bundle { path: str, member: str = "{{ name }}.app" }
+}
+
+pub struct Limits {
+    pub download: std.NonZeroU64 = 134_217_728
+    pub unpacked: std.NonZeroU64 = 536_870_912
+    pub pages: std.NonZeroU64 = 32
+}
+
+pub struct Platform { pub os: std.os.Os, pub arch: std.os.CpuArch, pub libc: Libc = Libc.Gnu }
+```
+
+Patterns accept `{{ name }}`, `{{ version }}` and `{{ target }}`.
+
+### Choosing a release
+
+- `Compatible` never crosses a major version, or a minor version below 1.0. Those releases
+  are reported as `Skip.Major`.
+- `Major` takes the newest release.
+- `Exact` takes that version, including a downgrade or prerelease. It returns no update if
+  that version is already current.
+- `prereleases: false` ignores a release if either its version or the forge marks it as a
+  prerelease. A current prerelease can still move to the matching stable version.
+- A release with no asset for the platform is reported as `Skip.NoAsset`, and the next best
+  one is tried.
+- Reaching the page limit sets `truncated` and keeps what was found. S3 lists keys
+  alphabetically, so a truncated bucket may be missing the newest release. An `Exact` version
+  not found in a truncated list fails with `BadListing`, not `ReleaseMissing`.
+
+### Choosing an asset
+
+`Named` is the recommended form, for example `"demo-{{ version }}-{{ target }}.tar.gz"`.
+
+`Auto` compares name parts without regard to case:
+
+1. Drop checksum and signature files, and formats this package can't install, such as `.deb`,
+   `.dmg`, `.msi` and `.zst`.
+2. Keep names containing the exact target triple. If there are none, keep names containing
+   both the OS and the architecture, using these aliases: `darwin`/`macos`,
+   `aarch64`/`arm64`, `x86_64`/`amd64`/`x64`. An OS name may end in digits, as in `macos14`.
+   Android files don't count as Linux. macOS files marked only `universal` need `Named`.
+3. On Linux, a GNU platform prefers GNU or unmarked files, then accepts musl. A musl platform
+   prefers musl, then accepts unmarked files, and never accepts a file marked GNU.
+4. One match wins. None means `NoAsset`. Several fail with `AssetAmbiguous`, listing the names.
+
+There is no fallback that ignores the platform.
+
+## Verification
+
+```blood
+pub service Verifier {
+    fn verify(release: Release, asset: Asset, data: [u8]) fails { Error }
+}
+```
+
+| Layer | Trusts |
+|---|---|
+| `Verifier.Zipsign(keys)` | A zipsign signature inside a `.tar.gz`, by any of the keys |
+| `Verifier.Ed25519(key, suffix)` | A detached signature beside the asset, such as `app.tar.gz.sig` |
+| `Verifier.Pinned(digest)` | One known digest |
+| `Verifier.ListedDigest` | The digest in the release listing |
+| `Verifier.SumsFile(pattern)` | A checksum file in the same release |
+| `Verifier.Unverified` | Everything |
+
+Only the first three protect against a compromised release server. `ListedDigest` and
+`SumsFile` detect damaged downloads. A zipsign signature also covers the file's name, so
+`Zipsign` requires the release version in it and an old signed archive can't pass as a new one.
+The Ed25519 signature covers the bytes only and can't tell. Closing that gap needs a signed
+manifest, which this design leaves for later.
+
+A layer that declares `needs { Verifier }` stacks on another one, so checks can be combined.
+Layers can hold a runtime key, which the current `fn([u8]) -> bool` hooks cannot.
+
+Blood's cryptography is still unaudited, so the README warning stays.
+
+## Fetching
+
+```blood
+pub service Fetch {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error }
+}
+pub enum Accept { Listing, Binary }
+pub struct Response { pub data: Vec<u8>, pub final_url: str = "", pub next: Option<str> = .None }
+```
+
+- `Fetch.Anonymous` sends no credentials.
+- `Fetch.Bearer(origin, token)` sends the token only to that exact origin. The caller supplies
+  the token, so the library no longer reads `SELF_UPDATE_TOKEN`.
+
+`Fetch` replaces `Http`, which is easily confused with the `http` package.
+
+## Installing and rolling back
+
+1. Stage beside the destination in a directory owned by this package, not `std.test.TempDir`.
+2. Write and sync the new files.
+3. For a file, hard-link the current one to `.demo.previous`, then rename the new one into
+   place. For a directory, exchange the two, then move the old one to `.App.previous`. An
+   older backup is replaced in one step, so there is always one.
+4. Sync the parent directory.
+
+The destination is never missing during this. A failure in step 3 undoes the swap. If the undo
+fails too, the update stands and `previous` is `.None`, because the new version is verified and
+in place. Only one previous version is kept, and
+`keep_previous: false` keeps none.
+
+`rollback` works from the path instead of an `Installed` value, because the need for it usually
+shows up after a restart. It fails with `NoBackup` if there is nothing to restore.
+
+Symlinked destinations are still refused. Callers who want to follow one can pass
+`std.sys.Fs.resolve(path)?`.
+
+## Errors
+
+```blood
+pub enum Error {
+    InvalidConfig { field: str, reason: str }
+    Network { host: str, reason: str }
+    RateLimited { retry_after: Option<u64> }
+    HttpStatus { host: str, status: u64 }
+    BadListing { reason: str }
+    ReleaseMissing { version: str }
+    AssetMissing { version: str }
+    AssetAmbiguous { version: str, names: Vec<str> }
+    Untrusted { asset: str, why: Distrust }
+    TooLarge { what: str, limit: u64 }
+    BadArchive { asset: str, reason: str }
+    MemberMissing { asset: str, member: str }
+    UnsafeName { name: str }
+    Io { step: str, cause: std.sys.IoError }
+    NoBackup { path: str }
+}
+pub enum Distrust { Missing, Mismatch, Unsupported, Rejected { reason: str } }
+```
+
+`Error` has a hand-written `Show` that gives one readable line. It names hosts but never prints
+full URLs, which can contain tokens. `AssetMissing` is used when an `Exact` release has no
+matching asset.
+
+## What changes for callers
+
+| Today | 0.2 |
+|---|---|
+| `Selection`, `Strategy`, `target_version` | `Upgrade` and `prereleases` |
+| `target: str`, `get_target()` | `Platform`, `Platform.host()` |
+| `asset_name`, `identifier` | `AssetName.Named` |
+| `github(..)`, `s3(..)` and the other source functions | `Source` variants |
+| `bin_name`, `install_path`, `member`, `executable` | `name` and `Destination.File` |
+| `install_tree(..)` | `Destination.Tree` through the normal pipeline |
+| `stage_bundle(..)`, `StagedBundle` | `Destination.Bundle`, then `Verified.stage` and `Staged` |
+| `can_replace(path)` | `can_replace(destination)` |
+| `verifying_keys` | `Verifier.Zipsign` |
+| `Error.SignatureMissing`, `Error.VerificationFailed` | `Error.Untrusted`, with a `Distrust` |
+| `require_digest`, `checksum`, `sums_asset`, `verify`, `verify_archive` | A `Verifier` layer |
+| `no_confirm`, `show_output`, `Error.Declined` | Removed. The caller prompts between `check` and `download` |
+| `Http`, `Native("")` | `Fetch`, `Fetch.Anonymous` |
+| `Status` | `Option<Installed>` |
+| `parse_page`, `Page`, `safe_name`, `safe_member`, `member_path`, `Variables`, `checksum_from_sums`, `version.*`, `verify_zipsign_tar`, `ed25519ph_verify` | Private |
+
+`restart` and `CheckInterval` stay as they are.
+
+## Not in this version
+
+Signed manifests, streaming downloads to disk, Windows replacement, zstd and progress
+reporting. `Verified` hides its storage, so streaming can be added without another API break.

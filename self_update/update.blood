@@ -1,140 +1,34 @@
 namespace self_update
 
-pub struct Config {
-    pub source: Source
-    pub selection: Selection
-    pub bin_name: str
-    pub install_path: str
-    pub member: str = "{{ bin }}"
-    pub executable: bool = true
-    pub max_download_size: u64 = 134217728
-    pub max_unpacked_size: u64 = 536870912
-    pub checksum: str = ""
-    pub sums_asset: str = ""
-    pub require_digest: bool = false
-    /// zipsign publisher keys. When set, the asset must be a .tar.gz that one of them signed, and
-    /// its name must contain the release's version.
-    pub verifying_keys: Vec<[u8; 32]> = []
-    pub verify_archive: Option<fn([u8]) -> bool> = .None
-    pub verify: Option<fn([u8]) -> bool> = .None
-    pub no_confirm: bool = false
-    pub show_output: bool = true
+/// Bytes that a `Verifier` accepted. Only `Plan.download` can make one.
+pub struct Verified {
+    priv plan: Plan
+    priv data: Vec<u8>
 }
 
-pub struct Status {
-    pub updated: bool
+pub struct Installed {
     pub version: str
+    pub path: str
+    /// Where the replaced version was kept.
+    pub previous: Option<str> = .None
 }
 
-pub fn check(config: Config) -> Option<Release> needs { Http } fails { Error } {
-    let releases = list_releases(config.source)?
-    if config.source.backend == .S3 {
-        let matching: Vec<Release> = []
-        for r in releases {
-            if r.name == config.bin_name && match_asset(r, config.selection) is .Some(_) {
-                matching.push(r.clone())
-            }
-        }
-        return choose_latest_release(matching, config.selection)?
-    }
-    choose_latest_release(releases, config.selection)?
+/// Downloads the asset into memory and has the `Verifier` check it.
+pub fn Plan.download(move plan: Plan) -> Verified needs { Fetch, Verifier } fails { Error } {
+    let data = download(plan.asset.url, plan.config.limits.download)?
+    Verifier.verify(plan.release, plan.asset, data)?
+    Verified { plan: move plan, data: move data }
 }
 
-priv fn match_asset(release: Release, query: Selection) -> Option<ReleaseAsset> {
-    if query.asset_name.is_empty() { return release.asset_for(query.target, query.identifier) }
-    for item in release.assets {
-        if item.name == query.asset_name { return .Some(item.clone()) }
-    }
-    .None
+/// Replaces the installed version. The same as `stage` then `commit`.
+pub fn Verified.install(move v: Verified) -> Installed needs { std.sys.Fs } fails { Error } {
+    let staged = v.stage()?
+    Staged.commit(move staged)?
 }
 
-pub fn selected_asset(release: Release, query: Selection) -> ReleaseAsset fails { Error } {
-    if query.target.is_empty() { fail .InvalidConfig }
-    let .Some(asset) = match_asset(release, query) else { fail .AssetMissing }
-    if !safe_name(asset.name) || !clean(asset.download_url) { fail .UnsafeName }
-    asset
-}
-
-/// Whether a file name carries `version`, and not just as the tail of a longer number.
-/// A publisher signature covers the name but not the release that lists it. Without this check a
-/// hijacked release feed could offer an old signed archive as a new version.
-priv fn names_version(name: str, version: str) -> bool {
-    if version.is_empty() { return false }
-    let at: u64 = 0
-    loop {
-        let i = name.find_from(version, at) catch { NotFound {} => return false }
-        let end = i + version.len()
-        let joined_before = i > 0 && (name.byte(i - 1) == '.' || is_digit(name.byte(i - 1)))
-        let joined_after = end < name.len() && is_digit(name.byte(end))
-        if !joined_before && !joined_after { return true }
-        at = end
-    }
-}
-
-priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
-
-/// Independently enforce each configured source of verification.
-pub fn verified_download(config: Config, release: Release, asset: ReleaseAsset) -> Vec<u8> needs { Http } fails { Error } {
-    if asset.name == config.sums_asset { fail .InvalidConfig }
-    if config.require_digest && asset.digest.is_empty() { fail .ChecksumMissing }
-    if !config.verifying_keys.is_empty() && !names_version(asset.name, release.version) { fail .VerificationFailed }
-    let data = download(asset.download_url, config.max_download_size)?
-    if !asset.digest.is_empty() { verify_checksum(data, asset.digest)? }
-    if !config.checksum.is_empty() { verify_checksum(data, config.checksum)? }
-    if !config.verifying_keys.is_empty() { verify_zipsign_tar(data, asset.name, config.verifying_keys)? }
-    if config.verify_archive is .Some(verify) {
-        if !verify(data) { fail .VerificationFailed }
-    }
-    if !config.sums_asset.is_empty() {
-        for item in release.assets {
-            if item.name == config.sums_asset {
-                let limit = if config.max_download_size < 1048576 { config.max_download_size } else { 1048576 }
-                let bytes = download(item.download_url, limit)?
-                let sums = std.text.from_utf8(bytes) catch { _ => fail .InvalidResponse }
-                verify_checksum(data, checksum_from_sums(sums, asset.name)?)?
-                return data
-            }
-        }
-        fail .ChecksumMissing
-    }
-    data
-}
-
-priv fn confirm(config: Config, release: Release, asset: ReleaseAsset) needs { std.sys.Stdio } fails { Error, std.sys.IoError } {
-    if !clean(release.version) || !clean(config.install_path) { fail .UnsafeName }
-    if config.show_output || !config.no_confirm {
-        let server = origin(asset.download_url) ?? "[private URL]"
-        std.sys.Stdio.write_out("Update to ${release.version} using ${asset.name}\nSource: $server\nDestination: ${config.install_path}\n")?
-    }
-    if !config.no_confirm {
-        std.sys.Stdio.write_out("Install update? [y/N] ")?
-        let input = std.bytes.Bytes.new()
-        // A partial read of "y" is not yet an affirmative answer.
-        loop {
-            if std.sys.Stdio.read_in_max(mut input, 1)? == 0 { break }
-            if input.view_of()[input.len() - 1] == 10 { break }
-            if input.len() > 64 { fail .Declined }
-        }
-        let answer = input.to_str() catch { _ => fail .Declined }
-        let lower = std.text.ascii_lower_str(answer.trim())
-        if lower != "y" && lower != "yes" { fail .Declined }
-    }
-}
-
-pub fn update(config: Config) -> Status needs { Http, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
-    let .Some(release) = check(config)? else {
-        return Status { updated: false, version: config.selection.current_version.clone() }
-    }
-    let asset = selected_asset(release, config.selection)?
-    let path = member_path(config.member, Variables {
-        bin: config.bin_name.clone(), version: release.version.clone(), target: config.selection.target.clone()
-    })?
-    confirm(config, release, asset)?
-    let data = verified_download(config, release, asset)?
-    let bytes = extract(asset.name, data, path, config.max_unpacked_size)?
-    if config.verify is .Some(verify) {
-        if !verify(bytes) { fail .VerificationFailed }
-    }
-    install_file(config.install_path, bytes, config.executable)?
-    Status { updated: true, version: release.version.clone() }
+/// Checks, downloads, verifies and installs without asking. `.None` means nothing to do.
+pub fn update(config: Config) -> Option<Installed> needs { Fetch, Verifier, std.sys.Fs } fails { Error } {
+    let found = check(config)?
+    let .Some(plan) = found.update else { return .None }
+    .Some(plan.download()?.install()?)
 }

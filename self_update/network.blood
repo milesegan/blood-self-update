@@ -1,28 +1,44 @@
 namespace self_update
 
+@derive(Copy, Eq)
+pub enum Accept {
+    /// A release list, up to one page.
+    Listing
+    /// An asset's own bytes. GitHub answers with metadata unless it is asked for them.
+    Binary
+}
+
 pub struct Response {
     pub data: Vec<u8>
-    /// URL after redirects. Custom transports may omit it when unchanged.
+    /// The address after redirects. A custom layer may leave it empty when it didn't change.
     pub final_url: str = ""
-    pub next_link: str = ""
-    pub has_next: Option<bool> = .None
+    /// The `rel="next"` target of a `Link` header.
+    pub next: Option<str> = .None
 }
 
-pub service Http {
-    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error }
+/// How the updater reaches a server. Write your own layer for a proxy or a different trust policy.
+pub service Fetch {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error }
 }
 
-priv fn origin(url: str) -> str fails { Error } {
-    if !url.starts_with("https://") || !clean(url) || url.contains("\\") || url.contains(" ") { fail .InvalidConfig }
-    if url.contains("\"") { fail .InvalidConfig }
+/// `https://host[:port]` of a URL, or `.None` for anything that is not a plain HTTPS address.
+priv fn origin(url: str) -> Option<str> {
+    if !url.starts_with("https://") || !clean(url) || url.contains("\\") || url.contains(" ") { return .None }
+    if url.contains("\"") { return .None }
     let end = url.len()
     for delimiter in ["/", "?", "#"] {
         let index = url.find_from(delimiter, 8) ?? url.len()
         if index < end { end = index }
     }
     let host = url[8..end]
-    if host.is_empty() || host.contains("@") || host.contains("%") { fail .InvalidConfig }
-    url[0..end].clone()
+    if host.is_empty() || host.contains("@") || host.contains("%") { return .None }
+    .Some(url[0..end].clone())
+}
+
+/// The server part of a URL for messages, without a path or query that could hold a token.
+priv fn host_of(url: str) -> str {
+    let .Some(server) = origin(url) else { return "the server" }
+    server[8..server.len()].clone()
 }
 
 /// Read Link parameters without splitting commas in cursors or quoted titles.
@@ -64,56 +80,84 @@ priv fn next_link(header: str) -> Option<str> {
     .None
 }
 
-priv fn page_url(source: Source, current: str, link: str) -> str fails { Error } {
-    let configured = http.parse_url(source.url) catch { _ => fail .InvalidResponse }
-    let base = http.parse_url(current) catch { _ => fail .InvalidResponse }
-    let next = http.resolve_location(base, link) catch { _ => fail .InvalidResponse }
-    if !(next.scheme is .Https) || !http.same_origin(configured, next) { fail .InvalidResponse }
+priv fn page_url(source: Feed, current: str, link: str) -> str fails { Error } {
+    let configured = http.parse_url(source.url) catch { _ => fail .InvalidConfig { field: "source", reason: "not a valid address" } }
+    let base = http.parse_url(current) catch { _ => fail .BadListing("unreadable page address") }
+    let next = http.resolve_location(base, link) catch { _ => fail .BadListing("unreadable next page address") }
+    if !(next.scheme is .Https) || !http.same_origin(configured, next) { fail .BadListing("the next page is on another server") }
     http.url_text(next)
+}
+
+/// `Retry-After` may also be a date, which is reported as unknown.
+priv fn seconds(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text.trim())?) } catch { std.Malformed { .. } | std.Overflow {} => .None }
 }
 
 priv fn response(move reply: http.ClientResponse) -> Response fails { Error } {
     let remaining = reply.header("x-ratelimit-remaining") ?? ""
     let retry = reply.header("retry-after") ?? ""
     if reply.status == 429 || (reply.status == 403 && (remaining.trim() == "0" || !retry.trim().is_empty())) {
-        fail .RateLimited
+        fail .RateLimited(seconds(retry))
     }
-    if reply.status != 200 { fail .Http(reply.status.to_u64()) }
-    let next: Option<bool> = .None
-    let target = ""
+    if reply.status != 200 { fail .HttpStatus { host: host_of(reply.url), status: reply.status.to_u64() } }
+    let next: Option<str> = .None
     for link in reply.headers.get_all("link") {
-        if link.is_empty() { continue }
         if next_link(link) is .Some(location) {
-            if location.is_empty() { fail .InvalidResponse }
-            target = location
-            next = .Some(true)
+            if location.is_empty() { fail .BadListing("empty next page address") }
+            next = .Some(location)
             break
         }
-        next = .Some(false)
     }
-    Response { data: reply.body, final_url: reply.url, has_next: next, next_link: target }
+    Response { data: reply.body, final_url: reply.url, next: next }
 }
 
-priv fn request(url: str, binary: bool, limit: u64, auth_origin: str) -> http.ClientRequest
-    needs { std.sys.Env } fails { Error } {
-    let server = origin(url)?
-    if limit == 0 { fail .InvalidConfig }
+/// A token and the only server it may be sent to.
+priv struct Credentials {
+    priv origin: str
+    priv token: str
+}
+
+priv fn request(url: str, accept: Accept, limit: std.NonZeroU64, credentials: Option<Credentials>) -> http.ClientRequest fails { Error } {
+    let .Some(server) = origin(url) else { fail .InvalidConfig { field: "url", reason: "must be a plain https address" } }
     let req = http.ClientRequest.get(url)
-    req.max_response_bytes = limit
+    let max: u64 = limit
+    req.max_response_bytes = max
     req.timeout = http.ClientTimeout { connect_ms: 0, headers_ms: 0, idle_ms: 0, total_ms: 300_000 }
-    req.headers.set("User-Agent", "blood-self-update") catch { _ => fail .InvalidConfig }
-    if binary {
-        req.headers.set("Accept", "application/octet-stream") catch { _ => fail .InvalidConfig }
-    }
-    if !auth_origin.is_empty() {
-        if origin(auth_origin)? != auth_origin { fail .InvalidConfig }
-        if server == auth_origin {
-            let .Some(token) = std.sys.Env.var("SELF_UPDATE_TOKEN") else { fail .InvalidConfig }
-            if token.trim().is_empty() || !clean(token) { fail .InvalidConfig }
-            req.headers.set("Authorization", "Bearer $token") catch { _ => fail .InvalidConfig }
+    set_header(mut req, "User-Agent", "blood-self-update")?
+    if accept == .Binary { set_header(mut req, "Accept", "application/octet-stream")? }
+    if credentials is .Some(c) {
+        if origin(c.origin) != .Some(c.origin.clone()) {
+            fail .InvalidConfig { field: "token origin", reason: "must be https://host with nothing after it" }
         }
+        if c.token.trim().is_empty() || !clean(c.token) {
+            fail .InvalidConfig { field: "token", reason: "empty or has control characters" }
+        }
+        if server == c.origin { set_header(mut req, "Authorization", "Bearer ${c.token}")? }
     }
     req
+}
+
+priv fn set_header(mut req: http.ClientRequest, name: str, value: str) fails { Error } {
+    req.headers.set(name, value) catch { _ => fail .InvalidConfig { field: "header $name", reason: "not a valid value" } }
+}
+
+/// Leaves out details that quote a URL or came from the server.
+priv fn network_reason(kind: http.RequestError) -> str {
+    match kind {
+        .InvalidUrl { .. } => "invalid address"
+        .InvalidHeader { .. } => "invalid header"
+        .Insecure => "not an https address"
+        .Downgrade { .. } => "redirected away from https"
+        .BadRedirect { .. } => "invalid redirect"
+        .TooManyRedirects { max } => "more than $max redirects"
+        .Connect { .. } => "connection failed"
+        .Dns { .. } => "host name not found"
+        .Tls { kind: fault, .. } => "TLS failed ($fault)"
+        .Timeout { .. } => "timed out"
+        .Cancelled => "cancelled"
+        .Transport { .. } => "connection lost"
+        .BodyRead { .. } => "reply was cut short"
+    }
 }
 
 priv fn send(req: http.ClientRequest) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
@@ -121,39 +165,47 @@ priv fn send(req: http.ClientRequest) -> Response needs { http.Client, std.sys.C
     let policy = http.RetryConfig.backoff(http.BackoffOptions { attempts: 1, deadline_ms: .Some(300_000) })
     let redirects = http.RedirectConfig { max_redirects: 8, strip_sensitive_cross_origin: true, allow_https_downgrade: false }
     let reply = http.execute_with_retry_and_redirects(req, move policy, redirects) catch {
-        http.ClientError.Response { kind: .BodyTooLarge { .. }, .. } => fail .TooLarge
-        _ => fail .Transport
+        http.ClientError.Response { kind: .BodyTooLarge { max, .. }, .. } => fail .TooLarge { what: "the server's reply", limit: max }
+        http.ClientError.Response { url, .. } => fail .Network { host: host_of(url), reason: "unreadable reply" }
+        http.ClientError.Request { url, kind, .. } => fail .Network { host: host_of(url), reason: network_reason(kind) }
     }
     response(move reply)?
 }
 
-/// Native HTTP/1.1 over Blood TLS 1.3 with system trust roots.
-/// Use "" for anonymous requests or the exact HTTPS origin for SELF_UPDATE_TOKEN.
-pub layer Native(move auth_origin: str): Http needs {
-    std.sys.Env, std.sys.Clock, http.Client
-} {
-    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
-        let req = request(url, binary, limit, auth_origin)?
-        send(req)?
+/// HTTP/1.1 over Blood TLS 1.3 with system trust roots. Sends no credentials.
+pub layer Fetch.Anonymous: Fetch needs { std.sys.Clock, http.Client } {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error } {
+        send(request(url, accept, limit, .None)?)?
     }
 }
 
-pub fn download(url: str, limit: u64) -> Vec<u8> needs { Http } fails { Error } {
-    let bytes = Http.get(url, true, limit)?.data
-    if bytes.len() > limit { fail .TooLarge }
-    if bytes.is_empty() { fail .InvalidResponse }
+/// As `Fetch.Anonymous`, but sends `token` to `server`, such as `https://api.github.com`, and to
+/// no other origin, including after a redirect.
+pub layer Fetch.Bearer(move server: str, move token: str): Fetch needs { std.sys.Clock, http.Client } {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error } {
+        let credentials = Credentials { origin: server.clone(), token: token.clone() }
+        send(request(url, accept, limit, .Some(credentials))?)?
+    }
+}
+
+priv fn download(url: str, limit: std.NonZeroU64) -> Vec<u8> needs { Fetch } fails { Error } {
+    let bytes = Fetch.get(url, .Binary, limit)?.data
+    if bytes.len() > limit { fail .TooLarge { what: "the download", limit: limit } }
+    if bytes.is_empty() { fail .Network { host: host_of(url), reason: "empty download" } }
     bytes
 }
 
-pub fn list_releases(source: Source) -> Vec<Release> needs { Http } fails { Error } {
+/// Releases in the order the source lists them, reading at most `pages` pages.
+pub fn list(from: Source, pages: std.NonZeroU64) -> Listing needs { Fetch } fails { Error } {
+    let source = feed(from)
     let result: Vec<Release> = []
     let groups: Map<str, u64> = Map.new()
     let token = ""
     let linked = ""
     let bucket = source.backend == .S3
-    let limit: u64 = 16777216
+    let limit: std.NonZeroU64 = 16_777_216
     let page_size: u64 = if source.backend == .Gitea { 50 } else { 100 }
-    for index in 0..source.max_pages {
+    for index in 0..pages {
         let url = source.url.clone()
         let sep = if url.contains("?") { "&" } else { "?" }
         if bucket {
@@ -166,9 +218,9 @@ pub fn list_releases(source: Source) -> Vec<Release> needs { Http } fails { Erro
             let key = if source.backend == .Gitea { "limit" } else { "per_page" }
             url.push("${sep}$key=$page_size&page=${index + 1}")
         }
-        let reply = Http.get(url, false, limit)?
+        let reply = Fetch.get(url, .Listing, limit)?
         let data = reply.data
-        if data.len() > limit { fail .TooLarge }
+        if data.len() > limit { fail .TooLarge { what: "the release list", limit: limit } }
         let effective = source.clone()
         if !bucket {
             effective.url = if reply.final_url.is_empty() { url.clone() } else { reply.final_url.clone() }
@@ -186,14 +238,16 @@ pub fn list_releases(source: Source) -> Vec<Release> needs { Http } fails { Erro
             result.push(release.clone())
         }
         token = page.continuation.clone()
-        if !bucket && source.backend != .Manifest && !reply.next_link.is_empty() {
-            linked = page_url(source, effective.url, reply.next_link)?
-            continue
-        }
-        linked = ""
-        if source.backend == .Manifest || (bucket && token.is_empty()) || (!bucket && !(reply.has_next ?? (page.count >= page_size))) {
-            return result
+        if bucket {
+            if token.is_empty() { return Listing { releases: result } }
+        } else if source.backend == .Manifest {
+            return Listing { releases: result }
+        } else if reply.next is .Some(location) {
+            linked = page_url(source, effective.url, location)?
+        } else if !linked.is_empty() || page.count < page_size {
+            // The end of a chain of links, or a page that isn't full.
+            return Listing { releases: result }
         }
     }
-    fail .PageLimit
+    Listing { releases: result, truncated: true }
 }

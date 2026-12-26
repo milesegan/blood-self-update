@@ -1,0 +1,26 @@
+namespace demo.update
+
+/// The publisher's 32-byte zipsign public key, in base64. Use your own: this one is a placeholder.
+priv const PUBLISHER: str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+
+/// Replaces a single executable. Edit the names before you run it.
+pub fn main() fails { self_update.Error, std.sys.IoError } {
+    provide {
+        std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
+        self_update.Fetch.Anonymous,
+        self_update.Verifier.Zipsign([self_update.verifying_key(PUBLISHER)?])
+    } {
+        let config = self_update.Config {
+            name: "demo"
+            current_version: "1.0.0"
+            source: .Github { owner: "owner", repo: "project" }
+            platform: self_update.Platform.host()?
+            destination: .File { path: "/opt/demo/bin/demo" }
+            asset: .Named("demo-{{ version }}-{{ target }}.tar.gz")
+        }
+        let .Some(plan) = self_update.check(config)?.update else { return }
+        std.sys.Stdio.write_out("Installing ${plan.release.version}\n")?
+        let done = plan.download()?.install()?
+        std.sys.Stdio.write_out("Installed ${done.path}\n")?
+    }
+}

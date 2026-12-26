@@ -1,7 +1,17 @@
 namespace self_update
 
+/// Where releases are listed. Server, API and bucket addresses use HTTPS and omit the trailing slash.
+pub enum Source {
+    Github { owner: str, repo: str, tag_prefix: str = "", api: str = "https://api.github.com" }
+    Gitlab { project: str, tag_prefix: str = "", server: str = "https://gitlab.com" }
+    Gitea { server: str, owner: str, repo: str, tag_prefix: str = "" }
+    Gitee { owner: str, repo: str, tag_prefix: str = "" }
+    S3 { bucket_url: str, key_prefix: str = "" }
+    Manifest { url: str }
+}
+
 @derive(Copy, Eq)
-pub enum Backend {
+priv enum Backend {
     Github
     Gitlab
     Gitea
@@ -10,13 +20,12 @@ pub enum Backend {
     S3
 }
 
-pub struct Source {
-    pub backend: Backend
-    /// HTTPS listing endpoint, manifest URL, or bucket root without query.
-    pub url: str
-    pub tag_prefix: str = ""
-    pub key_prefix: str = ""
-    pub max_pages: u64 = 32
+/// A `Source` as the page readers need it: which format to expect, and the listing address.
+priv struct Feed {
+    priv backend: Backend
+    priv url: str
+    priv tag_prefix: str = ""
+    priv key_prefix: str = ""
 }
 
 priv fn encode(value: str) -> str {
@@ -25,59 +34,52 @@ priv fn encode(value: str) -> str {
     s
 }
 
-pub fn github(owner: str, repo: str) -> Source {
-    Source { backend: .Github, url: "https://api.github.com/repos/${encode(owner)}/${encode(repo)}/releases" }
-}
-
-pub fn gitlab(project: str) -> Source {
-    Source { backend: .Gitlab, url: "https://gitlab.com/api/v4/projects/${encode(project)}/releases" }
-}
-
-pub fn gitea(server: str, owner: str, repo: str) -> Source {
-    Source { backend: .Gitea, url: "$server/api/v1/repos/${encode(owner)}/${encode(repo)}/releases" }
-}
-
-pub fn gitee(owner: str, repo: str) -> Source {
-    Source { backend: .Gitee, url: "https://gitee.com/api/v5/repos/${encode(owner)}/${encode(repo)}/releases" }
-}
-
-pub fn manifest(url: str) -> Source {
-    Source { backend: .Manifest, url: url.clone() }
-}
-
-pub fn s3(bucket_url: str, prefix: str) -> Source {
-    Source { backend: .S3, url: bucket_url.clone(), key_prefix: prefix.clone() }
-}
-
-pub struct Page {
-    pub releases: Vec<Release> = []
-    pub count: u64 = 0
-    pub continuation: str = ""
-}
-
-priv fn resolve_url(base: str, url: str) -> str {
-    if url.starts_with("https://") || url.starts_with("http://") || url.is_empty() { return url.clone() }
-    let path = base.split("?")[0].split("#")[0].clone()
-    let slash: u64 = 0
-    for i in 8..path.len() {
-        if path.byte(i) == 47 {
-            slash = i
-            if url.starts_with("/") { break }
+priv fn feed(source: Source) -> Feed {
+    match source {
+        .Github { owner, repo, tag_prefix, api } => Feed {
+            backend: .Github, tag_prefix: tag_prefix.clone(),
+            url: "$api/repos/${encode(owner)}/${encode(repo)}/releases"
         }
+        .Gitlab { project, tag_prefix, server } => Feed {
+            backend: .Gitlab, tag_prefix: tag_prefix.clone(),
+            url: "$server/api/v4/projects/${encode(project)}/releases"
+        }
+        .Gitea { server, owner, repo, tag_prefix } => Feed {
+            backend: .Gitea, tag_prefix: tag_prefix.clone(),
+            url: "$server/api/v1/repos/${encode(owner)}/${encode(repo)}/releases"
+        }
+        .Gitee { owner, repo, tag_prefix } => Feed {
+            backend: .Gitee, tag_prefix: tag_prefix.clone(),
+            url: "https://gitee.com/api/v5/repos/${encode(owner)}/${encode(repo)}/releases"
+        }
+        .S3 { bucket_url, key_prefix } => Feed { backend: .S3, url: bucket_url.clone(), key_prefix: key_prefix.clone() }
+        .Manifest { url } => Feed { backend: .Manifest, url: url.clone() }
     }
-    let root = if slash == 0 { path.clone() } else { path[0..slash].clone() }
-    if url.starts_with("/") { "$root$url" } else { "$root/$url" }
 }
 
-priv fn json_page(source: Source, data: [u8]) -> Page fails { std.json.Bad, Error } {
+priv struct Page {
+    priv releases: Vec<Release> = []
+    priv count: u64 = 0
+    priv continuation: str = ""
+}
+
+/// Resolves a relative asset address. One that can't be resolved is kept as it is and refused
+/// if it is ever chosen, so a single bad entry doesn't hide the other releases.
+priv fn resolve_url(base: str, url: str) -> str { resolved(base, url) ?? url.clone() }
+
+priv fn resolved(base: str, url: str) -> str fails { http.BadUrl, http.FetchError } {
+    http.url_text(http.resolve_location(http.parse_url(base)?, url)?)
+}
+
+priv fn json_page(source: Feed, data: [u8]) -> Page fails { std.json.Bad, Error } {
     let root = std.json.Cursor.new(data)
     root.skip_value()?
-    if !root.at_end() { fail .InvalidResponse }
+    if !root.at_end() { fail .BadListing("text after the JSON value") }
     let rows = std.json.Cursor.new(data)
     let kind = source.backend
     let static_file = kind == .Manifest
     if static_file {
-        if rows.field("schema")?.as_u64()? != 1 { fail .InvalidResponse }
+        if rows.field("schema")?.as_u64()? != 1 { fail .BadListing("unknown manifest schema") }
         let .Some(items) = rows.get_field("releases")? else { return Page {} }
         rows = items
     }
@@ -106,11 +108,11 @@ priv fn json_page(source: Source, data: [u8]) -> Page fails { std.json.Bad, Erro
             notes = row.str_or(if static_file { "notes_url" } else { "html_url" }, "")?
         }
         let release = Release {
-            version: v,
+            version: v.clone(),
             name: if static_file { tag.clone() } else { row.str_or("name", tag)? },
             date: row.str_or(if static_file { "date" } else { "created_at" }, "")?,
-            body: if static_file { "" } else { row.str_or(if kind == .Gitlab { "description" } else { "body" }, "")? },
-            release_notes_url: notes,
+            notes: if static_file { "" } else { row.str_or(if kind == .Gitlab { "description" } else { "body" }, "")? },
+            notes_url: notes,
             prerelease: !static_file && row.bool_or("prerelease", false)?
         }
         loop {
@@ -120,26 +122,26 @@ priv fn json_page(source: Source, data: [u8]) -> Page fails { std.json.Bad, Erro
             let url = item.str_or(field, "")?
             if name.is_empty() || url.is_empty() {
                 if kind == .Gitee { continue }
-                fail .InvalidResponse
+                fail .BadListing("release $v has an asset without a name or address")
             }
-            release.assets.push(ReleaseAsset {
-                name: name, download_url: resolve_url(source.url, url), digest: item.str_or("digest", "")?
-            })
+            let text = item.str_or("digest", "")?
+            let digest: Option<str> = if text.is_empty() { .None } else { .Some(text) }
+            release.assets.push(Asset { name: name, url: resolve_url(source.url, url), digest: digest })
         }
         page.releases.push(release)
     }
     page
 }
 
-pub fn parse_page(source: Source, data: [u8]) -> Page fails { Error } {
+priv fn parse_page(source: Feed, data: [u8]) -> Page fails { Error } {
     if source.backend == .S3 { return bucket_page(source, data)? }
     json_page(source, data) catch {
-        std.json.Bad { .. } => fail .InvalidResponse
+        std.json.Bad { at, expected, .. } => fail .BadListing("expected $expected at byte $at")
         e => fail e
     }
 }
 
-priv fn bucket_asset(source: Source, key: str, mut page: Page) {
+priv fn bucket_asset(source: Feed, key: str, mut page: Page) {
     if !key.starts_with(source.key_prefix) { return }
     let path = key.split("/")
     let name = path[path.len() - 1].clone()
@@ -154,15 +156,15 @@ priv fn bucket_asset(source: Source, key: str, mut page: Page) {
         if !parsed.build.is_empty() { continue }
         let escaped = ""
         std.enc.push_percent(mut escaped, key, .Path)
-        let asset = ReleaseAsset { name: name.clone(), download_url: "${source.url}/$escaped" }
+        let asset = Asset { name: name.clone(), url: "${source.url}/$escaped" }
         let app = std.text.join(parts.slice(0, i), "-")
         if app.is_empty() { continue }
-        page.releases.push(Release { name: app, version: v, assets: [asset] })
+        page.releases.push(Release { name: app, version: v.clone(), assets: [asset] })
         return
     }
 }
 
-priv fn bucket_page(source: Source, data: [u8]) -> Page fails { Error } {
+priv fn bucket_page(source: Feed, data: [u8]) -> Page fails { Error } {
     let scanner = xml.Scanner.new()
     scanner.push(data)
     scanner.finish()
@@ -174,28 +176,28 @@ priv fn bucket_page(source: Source, data: [u8]) -> Page fails { Error } {
     let truncated = false
     let root = false
     loop {
-        let step = scanner.next() catch { _ => fail .InvalidResponse }
+        let step = scanner.next() catch { _ => fail .BadListing("malformed bucket listing") }
         if step is .Eof { break }
-        let .Token(t) = step else { fail .InvalidResponse }
+        let .Token(t) = step else { fail .BadListing("malformed bucket listing") }
         let bytes = scanner.buffer()
         if t.kind == .Text || t.kind == .Cdata {
             let text = if t.kind == .Text { xml.decode(t.content(bytes)) } else {
-                std.text.from_utf8_slice(t.content(bytes)) catch { _ => fail .InvalidResponse }
+                std.text.from_utf8_slice(t.content(bytes)) catch { _ => fail .BadListing("malformed bucket listing") }
             }
-            if stack.is_empty() && !text.trim().is_empty() { fail .InvalidResponse }
+            if stack.is_empty() && !text.trim().is_empty() { fail .BadListing("malformed bucket listing") }
             if !field.is_empty() { value.push(text) }
             continue
         }
         if t.kind == .Comment || t.kind == .Pi { continue }
-        let tag = std.text.from_utf8_slice(t.qualified(bytes)) catch { _ => fail .InvalidResponse }
+        let tag = std.text.from_utf8_slice(t.qualified(bytes)) catch { _ => fail .BadListing("malformed bucket listing") }
         if t.kind == .EndTag {
-            let expected = stack.pop() catch { _ => fail .InvalidResponse }
-            if tag != expected { fail .InvalidResponse }
+            let expected = stack.pop() catch { _ => fail .BadListing("malformed bucket listing") }
+            if tag != expected { fail .BadListing("malformed bucket listing") }
             if field == "Key" { bucket_asset(source, value, mut page) }
             if field == "NextContinuationToken" { page.continuation = value.clone() }
             if field == "IsTruncated" {
                 let flag = value.trim()
-                if flag != "true" && flag != "false" { fail .InvalidResponse }
+                if flag != "true" && flag != "false" { fail .BadListing("malformed bucket listing") }
                 truncated = flag == "true"
             }
             field = ""
@@ -203,10 +205,10 @@ priv fn bucket_page(source: Source, data: [u8]) -> Page fails { Error } {
             if stack.len() == 1 { contents = false }
             continue
         }
-        if !field.is_empty() || stack.len() >= 128 || t.kind == .Declaration { fail .InvalidResponse }
-        let local = std.text.from_utf8_slice(t.local(bytes)) catch { _ => fail .InvalidResponse }
+        if !field.is_empty() || stack.len() >= 128 || t.kind == .Declaration { fail .BadListing("malformed bucket listing") }
+        let local = std.text.from_utf8_slice(t.local(bytes)) catch { _ => fail .BadListing("malformed bucket listing") }
         if stack.is_empty() {
-            if root || local != "ListBucketResult" { fail .InvalidResponse }
+            if root || local != "ListBucketResult" { fail .BadListing("malformed bucket listing") }
             root = true
         }
         if t.kind == .EmptyTag { continue }
@@ -218,6 +220,6 @@ priv fn bucket_page(source: Source, data: [u8]) -> Page fails { Error } {
         }
         stack.push(tag)
     }
-    if !root || !stack.is_empty() || (truncated && page.continuation.is_empty()) { fail .InvalidResponse }
+    if !root || !stack.is_empty() || (truncated && page.continuation.is_empty()) { fail .BadListing("incomplete bucket listing") }
     page
 }

@@ -1,0 +1,60 @@
+name: Check
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.host }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # To update Blood, change the version and copy the hashes from the release's SHA256SUMS.txt.
+        include:
+          - host: macos-arm64
+            runner: macos-15
+            blood: 0.0.23
+            sha256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+          - host: linux-x86_64
+            runner: ubuntu-24.04
+            blood: 0.0.23
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - host: linux-arm64
+            runner: ubuntu-24.04-arm
+            blood: 0.0.23
+            sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        env:
+          VERSION: ${{ matrix.blood }}
+          HOST: ${{ matrix.host }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-$HOST.tar.gz"
+          echo "$SHA256  $archive" | shasum -a 256 --check
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Show versions
+        run: |
+          blood --version
+          clang --version
+
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test

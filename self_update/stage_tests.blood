@@ -1,0 +1,285 @@
+namespace self_update
+
+/// Skips the network and the verifier, which have their own tests.
+priv fn verified(config: Config, name: str, data: [u8]) -> Verified fails { Error } {
+    let plan = plan_for(config, Release { version: "2.0.0" }, asset(name))?
+    Verified { plan: move plan, data: std.slice.to_vec(data) }
+}
+
+priv fn install(config: Config, body: str) -> Installed needs { std.sys.Fs } fails { Error } {
+    verified(config, "app", body)?.install()?
+}
+
+/// The names in a directory, sorted.
+priv fn listing(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.join([entry.name.clone() for entry in std.sys.Fs.list(path)?], " ")
+}
+
+priv fn mode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode.to_u32() & 511 }
+
+priv fn set_mode(path: str, bits: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, bits)?
+}
+
+test "a file is replaced, kept and rolled back once" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let config = test_config(org_repo(), path)
+        assert install(config, "one")?.previous is .None
+        assert listing(temp.path())? == "app" && mode(path)? == 493
+        assert (try rollback(config.destination)) is .Err(.NoBackup { .. })
+
+        let done = install(config, "two")?
+        assert done.version == "2.0.0" && done.previous == .Some(temp.join(".app.previous")?)
+        assert listing(temp.path())? == ".app.previous app"
+        let _ = install(config, "three")?
+        assert std.sys.Fs.read_text(path)? == "three"
+        rollback(config.destination)?
+        assert std.sys.Fs.read_text(path)? == "two" && mode(path)? == 493
+        assert listing(temp.path())? == "app"
+        assert (try rollback(config.destination)) is .Err(.NoBackup { .. })
+    }
+}
+
+test "without keep_previous nothing is left behind, not even an older version" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = test_config(org_repo(), temp.join("app")?)
+        for body in ["one", "two"] { let _ = install(config, body)? }
+        config.keep_previous = false
+        assert install(config, "three")?.previous is .None
+        assert listing(temp.path())? == "app"
+        assert (try rollback(config.destination)) is .Err(.NoBackup { .. })
+    }
+}
+
+test "a replaced file keeps its permissions" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("file")?
+        let config = test_config(org_repo(), path)
+        let _ = install(config, "old")?
+        set_mode(path, 448)?
+        let _ = install(config, "new")?
+        assert mode(path)? == 448
+        config.destination = .File { path: path.clone(), executable: false }
+        let _ = install(config, "data")?
+        assert mode(path)? == 384
+    }
+}
+
+test "a staged file can be inspected, then dropped" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let config = test_config(org_repo(), path)
+        let _ = install(config, "old")?
+        let staged = verified(config, "app", "new")?.stage()?
+        let staged_path = staged.path()
+        let seen = std.sys.Fs.read(staged_path) ?? []
+        Staged.discard(move staged)
+        assert staged_path.ends_with("/app") && seen == std.bytes.of_str("new")
+        assert std.sys.Fs.read_text(path)? == "old" && listing(temp.path())? == "app"
+    }
+}
+
+test "a directory is replaced by exactly the mapped files" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("App")?
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.write_text("$path/stale", "old")?
+        let archive = zip.Archive.new()
+        archive.put("app", "new", .Stored)?
+        archive.put("notes", "notes", .Deflated)?
+        let files: Vec<Mapping> = [
+            Mapping { member: "app", path: "bin/app", executable: true }, Mapping { member: "notes", path: "docs/notes" }
+        ]
+        let config = test_config(org_repo(), "")
+        config.destination = .Tree { path: path.clone(), files: files.clone() }
+        let _ = verified(config, "app.zip", archive.to_bytes())?.install()?
+        assert std.sys.Fs.read_text("$path/bin/app")? == "new" && std.sys.Fs.read_text("$path/docs/notes")? == "notes"
+        assert mode("$path/bin/app")? == 493 && mode("$path/docs/notes")? == 420
+        assert !std.sys.Fs.exists("$path/stale")?
+        // Twice, so a kept directory is itself replaced.
+        let _ = verified(config, "app.zip", archive.to_bytes())?.install()?
+        assert listing(temp.path())? == ".App.previous App"
+
+        files.push(Mapping { member: "missing", path: "bin/other" })
+        config.destination = .Tree { path: path.clone(), files: files }
+        assert (try verified(config, "app.zip", archive.to_bytes())?.install()) is .Err(.MemberMissing { .. })
+        assert std.sys.Fs.read_text("$path/bin/app")? == "new" && listing(temp.path())? == ".App.previous App"
+    }
+}
+
+test "bad destinations are refused before anything is downloaded" {
+    let config = test_config(org_repo(), "/opt/app")
+    let listing = Listing { releases: [release("1.1.0")] }
+    let bad: Vec<Destination> = [
+        .File { path: "app" }, .File { path: "/opt/" }, .File { path: "/opt/.." }, .File { path: "/opt/a\nb" },
+        .Tree { path: "/opt/app", files: [] }, .Tree { path: "/opt/app", files: [Mapping { member: "a", path: "../a" }] }
+    ]
+    for d in bad {
+        config.destination = d.clone()
+        assert (try choose(config, listing)) is .Err(.InvalidConfig { field: "destination", .. })
+    }
+    config.destination = .File { path: "/opt/app", member: "../{{ name }}" }
+    assert (try choose(config, listing)) is .Err(.UnsafeName { .. })
+}
+
+test "refuse links and the wrong kind of destination" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let target = temp.join("target")?
+        let link = temp.join("link")?
+        std.sys.write_text(target, "old")?
+        std.sys.Fs.symlink(target, link)?
+        assert (try install(test_config(org_repo(), link), "new")) is .Err(.InvalidConfig { .. })
+        assert std.sys.Fs.read_link(link)? == target && std.sys.Fs.read_text(target)? == "old"
+        let dir = temp.join("dir")?
+        std.sys.Fs.make_dir_all(dir)?
+        assert (try install(test_config(org_repo(), dir), "new")) is .Err(.InvalidConfig { .. })
+        assert listing(temp.path())? == "dir link target"
+    }
+}
+
+/// Fails every move onto a path that ends with `suffix`, including attempts to undo one.
+priv layer NoMove(move suffix: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if to.ends_with(suffix) { fail std.sys.io(.Denied, to) }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn exchange(a: str, b: str) fails { std.sys.IoError } {
+        if b.ends_with(suffix) { fail std.sys.io(.Denied, b) }
+        std.sys.Fs.exchange(a, b)?
+    }
+    ..
+}
+
+/// A filesystem without hard links.
+priv layer NoLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, "link") }
+    ..
+}
+
+test "a commit that fails part way puts everything back" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let config = test_config(org_repo(), path)
+        for body in ["one", "two"] { let _ = install(config, body)? }
+        for suffix in ["/app", "/.app.previous"] {
+            provide { NoMove(suffix.clone()) } {
+                assert (try install(config, "three")) is .Err(.Io { step: "install", .. })
+            }
+            assert std.sys.Fs.read_text(path)? == "two"
+            assert std.sys.Fs.read_text(temp.join(".app.previous")?)? == "one"
+            assert listing(temp.path())? == ".app.previous app"
+        }
+    }
+}
+
+test "a directory commit that fails part way puts everything back" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("App")?
+        let config = test_config(org_repo(), "")
+        config.destination = .Tree { path: path.clone(), files: [Mapping { member: "app", path: "app" }] }
+        for body in ["one", "two"] { let _ = verified(config, "app.zip", zipped(body)?)?.install()? }
+        for suffix in ["/App", "/.App.previous"] {
+            provide { NoMove(suffix.clone()) } {
+                assert (try verified(config, "app.zip", zipped("three")?)?.install()) is .Err(.Io { step: "install", .. })
+            }
+            assert std.sys.Fs.read_text("$path/app")? == "two"
+            assert std.sys.Fs.read_text(temp.join(".App.previous/app")?)? == "one"
+            assert listing(temp.path())? == ".App.previous App"
+        }
+    }
+}
+
+priv fn zipped(body: str) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("app", body, .Stored)?
+    archive.to_bytes()
+}
+
+test "the old version is copied where hard links are missing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let config = test_config(org_repo(), path)
+        let _ = install(config, "one")?
+        provide { NoLinks } { let _ = install(config, "two")? }
+        rollback(config.destination)?
+        assert std.sys.Fs.read_text(path)? == "one" && mode(path)? == 493
+    }
+}
+
+test "file failures say what went wrong and where" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let result = try install(test_config(org_repo(), temp.join("missing/app")?), "new")
+        assert result is .Err(.Io { .. })
+        if result is .Err(e) { assert "$e".starts_with("could not stage ") && "$e".contains("missing") }
+    }
+}
+
+/// The first move onto a path works, and everything after it fails.
+priv layer OneMove(move path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if to != path || from.ends_with("/old") { fail std.sys.io(.Denied, to) }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+test "an update that can't be undone stands, without a backup" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let config = test_config(org_repo(), path)
+        let _ = install(config, "one")?
+        provide { OneMove(path.clone()) } { assert install(config, "two")?.previous is .None }
+        assert std.sys.Fs.read_text(path)? == "two" && listing(temp.path())? == "app"
+    }
+}
+
+/// As if the process had umask 077.
+priv layer StrictUmask: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.open_mode_os(path, how, mode & 448)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode & 448)? }
+    ..
+}
+
+test "a strict umask doesn't lock other users out" {
+    provide { std.sys.Host, StrictUmask } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let config = test_config(org_repo(), path)
+        for body in ["one", "two"] {
+            let _ = install(config, body)?
+            assert mode(path)? == 493
+        }
+        let tree = temp.join("tree")?
+        config.destination = .Tree { path: tree.clone(), files: [Mapping { member: "app", path: "a/b/app", executable: true }] }
+        let _ = verified(config, "app.zip", zipped("one")?)?.install()?
+        for part in ["", "/a", "/a/b", "/a/b/app"] { assert mode("$tree$part")? == 493 }
+    }
+}

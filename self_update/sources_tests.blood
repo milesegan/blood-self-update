@@ -1,25 +1,25 @@
 namespace self_update
 
 test "manifest schema and relative URL" {
-    let p = parse_page(manifest("https://example.org/dist/list.json"), r#"{"schema":1,"releases":[{"version":"1.0.0","assets":[{"name":"app","url":"file"}]}]}"#)?
-    assert p.releases[0].assets[0].download_url == "https://example.org/dist/file"
+    let p = parse_page(feed(.Manifest("https://example.org/dist/list.json")), r#"{"schema":1,"releases":[{"version":"1.0.0","assets":[{"name":"app","url":"file"}]}]}"#)?
+    assert p.releases[0].assets[0].url == "https://example.org/dist/file"
 }
 
 test "S3 continuation and URL encoding" {
-    let p = parse_page(s3("https://bucket.example", "pub/"), "<ListBucketResult><Contents><Key>pub/my app-v1.0.0-linux</Key></Contents><IsTruncated>true</IsTruncated><NextContinuationToken>x&amp;y</NextContinuationToken></ListBucketResult>")?
+    let p = parse_page(feed(.S3 { bucket_url: "https://bucket.example", key_prefix: "pub/" }), "<ListBucketResult><Contents><Key>pub/my app-v1.0.0-linux</Key></Contents><IsTruncated>true</IsTruncated><NextContinuationToken>x&amp;y</NextContinuationToken></ListBucketResult>")?
     assert p.continuation == "x&y"
-    assert p.releases[0].assets[0].download_url == "https://bucket.example/pub/my%20app-v1.0.0-linux"
+    assert p.releases[0].assets[0].url == "https://bucket.example/pub/my%20app-v1.0.0-linux"
 }
 
 test "gitlab and gitee" {
-    let gl = parse_page(gitlab("org/repo"), r#"[{"tag_name":"v1.2.3","description":"notes","assets":{"links":[{"name":"app","url":"https://example.org/app"}]}}]"#)?
-    assert gl.releases[0].body == "notes"
-    let ge = parse_page(gitee("a","b"), r#"[{"tag_name":"1.0.0","assets":[{},{"name":"app","browser_download_url":"https://example.org/app"}]}]"#)?
+    let gl = parse_page(feed(.Gitlab { project: "org/repo" }), r#"[{"tag_name":"v1.2.3","description":"notes","assets":{"links":[{"name":"app","url":"https://example.org/app"}]}}]"#)?
+    assert gl.releases[0].notes == "notes"
+    let ge = parse_page(feed(.Gitee { owner: "a", repo: "b" }), r#"[{"tag_name":"1.0.0","assets":[{},{"name":"app","browser_download_url":"https://example.org/app"}]}]"#)?
     assert ge.releases[0].assets.len() == 1
 }
 
 test "manifest defaults and extension fields" {
-    let source = manifest("https://example.org/data.json")
+    let source = feed(.Manifest("https://example.org/data.json"))
     assert parse_page(source, r#"{"schema":1}"#)?.releases.is_empty()
     let page = parse_page(source, r#"{"schema":1,"releases":[{"version":"1.0.0","body":{},"prerelease":5}]}"#)?
     assert page.releases[0].assets.is_empty()
@@ -28,22 +28,26 @@ test "manifest defaults and extension fields" {
 test "relative URL with embedded scheme" {
     let url = resolve_url("https://host/releases/index.json", "app?redirect=https://cdn.example/file")
     assert url == "https://host/releases/app?redirect=https://cdn.example/file"
+    assert resolve_url("https://host/a/list.json", "//cdn.example/app") == "https://cdn.example/app"
+    assert resolve_url("https://host/a/list.json", "/app") == "https://host/app"
+    assert resolve_url("https://host/a/list.json", "https://cdn.example/app?sig=a%2Fb") == "https://cdn.example/app?sig=a%2Fb"
+    assert resolve_url("https://host/a/list.json", "bad name") == "bad name"
 }
 
 test "bucket rejects incomplete and mismatched XML" {
-    let source = s3("https://bucket.example", "")
+    let source = feed(.S3 { bucket_url: "https://bucket.example" })
     for xml_body in [
         "<ListBucketResult><Contents><Key>app-v2.0.0-linux</Key>",
         "<ListBucketResult><Contents></Key></ListBucketResult>",
         "<ListBucketResult/><ListBucketResult/>",
         "<Other><ListBucketResult/></Other>"
     ] {
-        assert (try parse_page(source, xml_body)) is .Err(.InvalidResponse)
+        assert (try parse_page(source, xml_body)) is .Err(.BadListing { .. })
     }
 }
 
 test "bucket recognizes rightmost version and only content keys" {
-    let source = s3("https://bucket.example", "")
+    let source = feed(.S3 { bucket_url: "https://bucket.example" })
     let page = parse_page(source, "<ListBucketResult><Contents><Key>tool-1.0.0-cli-v2.0.0-linux</Key></Contents><Contents><Key>app-v1.0.0-</Key></Contents><Key>app-v4.0.0-linux</Key></ListBucketResult>")?
     assert page.releases[0].name == "tool-1.0.0-cli"
     assert page.releases[0].version == "2.0.0"
@@ -51,8 +55,22 @@ test "bucket recognizes rightmost version and only content keys" {
 }
 
 test "S3 declaration namespaces CDATA and missing continuation" {
-    let source = s3("https://bucket.example", "")
+    let source = feed(.S3 { bucket_url: "https://bucket.example" })
     let page = parse_page(source, r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Contents><Key><![CDATA[tool-v1.2.3-linux]]></Key></Contents></ListBucketResult>"#)?
     assert page.releases.len() == 1 && page.releases[0].version == "1.2.3"
-    assert (try parse_page(source, "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>")) is .Err(.InvalidResponse)
+    assert (try parse_page(source, "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>")) is .Err(.BadListing { .. })
+}
+
+test "source addresses" {
+    assert feed(.Github { owner: "a b", repo: "c" }).url == "https://api.github.com/repos/a%20b/c/releases"
+    assert feed(.Github { owner: "a", repo: "b", api: "https://git.example/api/v3" }).url == "https://git.example/api/v3/repos/a/b/releases"
+    assert feed(.Gitlab { project: "org/repo", server: "https://git.example" }).url == "https://git.example/api/v4/projects/org%2Frepo/releases"
+    assert feed(.Gitea { server: "https://git.example", owner: "a", repo: "b" }).url == "https://git.example/api/v1/repos/a/b/releases"
+    assert feed(.Gitee { owner: "a", repo: "b" }).url == "https://gitee.com/api/v5/repos/a/b/releases"
+}
+
+test "tag prefix selects one project from a shared repository" {
+    let source = feed(.Github { owner: "a", repo: "b", tag_prefix: "tool-" })
+    let page = parse_page(source, r#"[{"tag_name":"tool-v1.2.0","assets":[]},{"tag_name":"v9.0.0","assets":[]}]"#)?
+    assert page.releases.len() == 1 && page.releases[0].version == "1.2.0"
 }

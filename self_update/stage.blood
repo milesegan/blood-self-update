@@ -1,0 +1,263 @@
+namespace self_update
+
+// The new version is written beside the old one, on the same volume, and moved into place in one
+// step. Every failure leaves the installed version as it was and removes what was staged.
+
+/// A complete new version, not yet in place. `commit` or `discard` it.
+pub linear struct Staged {
+    /// Holds everything below and is removed at the end.
+    priv dir: str
+    priv root: str
+    priv destination: Destination
+    priv keep_previous: bool
+    priv version: str
+}
+
+/// Where the new file or directory is now, to run or inspect before `commit`. It already has its
+/// final name, so tools such as codesign see what users will run.
+pub fn Staged.path(s: Staged) -> str { s.root.clone() }
+
+/// Unpacks the update beside the destination.
+pub fn Verified.stage(move v: Verified) -> Staged needs { std.sys.Fs } fails { Error } {
+    try { unpack(v.plan, v.data)? } catch {
+        std.sys.IoError { kind, path } => fail .Io { step: "stage", cause: std.sys.IoError { kind: kind, path: path } }
+        e => fail e
+    }
+}
+
+priv fn unpack(plan: Plan, data: Vec<u8>) -> Staged needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let destination = plan.config.destination.clone()
+    let limit = plan.config.limits.unpacked
+    let asset = plan.asset.name.clone()
+    let path = destination.path()
+    // Read what fits in memory first, so a bad archive never reaches the disk.
+    let payloads: Vec<Vec<u8>> = match destination {
+        .File { executable, .. } => {
+            let bytes = extract(asset, data, plan.member, limit)?
+            if executable && bytes.is_empty() { fail bad_archive(asset, "the program is empty") }
+            [bytes]
+        }
+        .Tree { files, .. } => mapped_files(asset, data, files, limit)?
+        .Bundle { .. } => []
+    }
+    let dir = make_stage(path)?
+    errdefer remove_quiet(dir)
+    let root = std.path.join(dir, leaf(path))
+    match destination {
+        .File { executable, .. } => write_new(root, payloads[0], file_mode(path, executable)?)?
+        .Tree { files, .. } => {
+            make_dirs(root)?
+            for i in 0..files.len() {
+                let full = std.path.join(root, files[i].path)
+                make_parent(full)?
+                write_new(full, payloads[i], if files[i].executable { 493 } else { 420 })?
+            }
+        }
+        .Bundle { .. } => {
+            make_dirs(root)?
+            unpack_bundle(asset, root, data, plan.member, limit)?
+        }
+    }
+    Staged {
+        dir: dir, root: root, destination: move destination
+        keep_previous: plan.config.keep_previous, version: plan.release.version.clone()
+    }
+}
+
+priv fn mapped_files(asset: str, data: Vec<u8>, files: Vec<Mapping>, limit: std.NonZeroU64) -> Vec<Vec<u8>> fails { Error } {
+    let payloads = members(asset, data, [file.member.clone() for file in files], limit)?
+    for i in 0..files.len() {
+        if files[i].executable && payloads[i].is_empty() { fail bad_archive(asset, "${files[i].member} is empty") }
+    }
+    payloads
+}
+
+/// Keeps the permissions of the file being replaced, adjusted for whether it can run.
+priv fn file_mode(path: str, executable: bool) -> u32 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return if executable { 493 } else { 420 } }
+    expect_kind(path, false)?
+    let mode = std.sys.Fs.stat(path)?.mode.to_u32() & 511
+    if executable { mode | 64 } else { mode & 438 }
+}
+
+/// Moves the new version into place, keeping the old one if configured. A failure leaves the
+/// installed version as it was. If the old one can't be kept or put back either, the update stands
+/// and `previous` is `.None`. A running program keeps its open files.
+pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs } fails { Error } {
+    let Staged { dir, root, destination, keep_previous, version } = move s
+    defer remove_quiet(dir)
+    let path = destination.path()
+    let is_dir = !(destination is .File { .. })
+    let previous = try { swap(dir, root, path, is_dir, keep_previous)? } catch {
+        std.sys.IoError { kind, path: at } => fail .Io { step: "install", cause: std.sys.IoError { kind: kind, path: at } }
+        e => fail e
+    }
+    Installed { version: version, path: path, previous: previous }
+}
+
+/// Removes the staged version and leaves the installed one alone.
+pub fn Staged.discard(move s: Staged) needs { std.sys.Fs } {
+    let Staged { dir, root: _, destination: _, keep_previous: _, version: _ } = move s
+    remove_quiet(dir)
+}
+
+priv fn swap(dir: str, root: str, path: str, is_dir: bool, keep: bool) -> Option<str>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.rename(root, path)?
+        sync_parent(path)
+        return .None
+    }
+    expect_kind(path, is_dir)?
+    // Exchanging leaves the old directory at `root`. A file needs a second name first.
+    let old = if is_dir { root.clone() } else { std.path.join(dir, "old") }
+    if is_dir { std.sys.Fs.exchange(root, path)? } else {
+        if keep { second_name(path, old)? }
+        std.sys.Fs.rename(root, path)?
+    }
+    let backup = backup_path(path)
+    if keep {
+        try { keep_as(old, backup, is_dir)? } catch {
+            std.sys.IoError { kind, path: at } => {
+                let undone = if is_dir { exchanged(old, path) } else { renamed(old, path) }
+                if undone { fail std.sys.IoError { kind: kind, path: at } }
+                // The new version is verified and in place, so this is an update without a backup.
+                return .None
+            }
+        }
+    } else if std.sys.Fs.exists(backup) ?? false {
+        // It would be two versions old. It is removed with the staging directory.
+        let _ = renamed(backup, std.path.join(dir, "older"))
+    }
+    sync_parent(path)
+    if keep { .Some(backup) } else { .None }
+}
+
+/// Makes `old` the backup in one step, so there is always one. A directory can't be renamed over
+/// another, so an older backup trades places with it and is removed with the staging directory.
+priv fn keep_as(old: str, backup: str, is_dir: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_dir && std.sys.Fs.exists(backup)? { std.sys.Fs.exchange(old, backup)? } else { std.sys.Fs.rename(old, backup)? }
+}
+
+/// Gives the installed file a second name, so it survives being replaced. Copies it where hard
+/// links aren't available.
+priv fn second_name(path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(name)) catch {
+        std.sys.IoError { .. } => {
+            let _ = std.sys.Fs.copy_file_with(path, name, std.sys.CopyOptions {})?
+        }
+    }
+}
+
+/// Puts back the version that the last update replaced. It works from the path alone, so a new
+/// process can call it. Only one version is kept, so it works once per update.
+pub fn rollback(destination: Destination) needs { std.sys.Fs } fails { Error } {
+    check_destination(destination)?
+    try { restore(destination.path(), !(destination is .File { .. }))? } catch {
+        std.sys.IoError { kind, path } => fail .Io { step: "restore", cause: std.sys.IoError { kind: kind, path: path } }
+        e => fail e
+    }
+}
+
+priv fn restore(path: str, is_dir: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let backup = backup_path(path)
+    if !std.sys.Fs.exists(backup)? { fail .NoBackup(path.clone()) }
+    expect_kind(backup, is_dir)?
+    if is_dir && std.sys.Fs.exists(path)? {
+        expect_kind(path, true)?
+        let dir = make_stage(path)?
+        defer remove_quiet(dir)
+        std.sys.Fs.exchange(backup, path)?
+        let _ = renamed(backup, std.path.join(dir, leaf(path)))
+    } else {
+        if std.sys.Fs.exists(path)? { expect_kind(path, false)? }
+        std.sys.Fs.rename(backup, path)?
+    }
+    sync_parent(path)
+}
+
+/// Whether an update could be staged beside `destination` now. Read-only disk images and folders
+/// this user can't write to answer false. It doesn't check the installed version itself: one that
+/// belongs to another user in a shared folder answers true, and `commit` then fails and leaves it.
+pub fn can_replace(destination: Destination) -> bool needs { std.sys.Fs } {
+    let dir: Option<str> = try probe(destination)
+    dir is .Some(_)
+}
+
+priv fn probe(destination: Destination) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    check_destination(destination)?
+    let dir = make_stage(destination.path())?
+    std.sys.Fs.remove_tree(dir)?
+    dir
+}
+
+priv fn leaf(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn parent_of(path: str) -> str { path[0..path.len() - leaf(path).len()].clone() }
+
+/// `/opt/demo` is kept as `/opt/.demo.previous`.
+priv fn backup_path(path: str) -> str { "${parent_of(path)}.${leaf(path)}.previous" }
+
+/// A new private directory beside `path`, which `check_destination` has accepted.
+priv fn make_stage(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = leaf(path)
+    let seed = std.sys.Fs.temp_seed(name)
+    for attempt in 0..64 {
+        let dir = "${parent_of(path)}.$name.update-${seed.0}-${seed.1 ^ attempt}"
+        try {
+            std.sys.Fs.create_dir_mode(dir, 448)?
+            return dir
+        } catch {
+            std.sys.IoError { kind, path: at } => if kind != .Exists { fail std.sys.IoError { kind: kind, path: at } }
+        }
+    }
+    fail std.sys.io(.Exists, path)
+}
+
+priv fn expect_kind(path: str, is_dir: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let kind = std.sys.Fs.lstat(path)?.kind
+    if is_dir && kind != .Dir { fail bad_destination("$path is not a directory") }
+    if !is_dir && kind != .File { fail bad_destination("$path is not a regular file") }
+}
+
+/// Writes a new file with exactly `mode`. The umask of whoever runs the update must not decide who
+/// can run the program afterwards.
+priv fn write_new(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.set_file_mode(fd, mode)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Makes `path` and any missing parents, all readable by everyone.
+priv fn make_dirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    make_parent(path)?
+    std.sys.Fs.create_dir_mode(path, 493)?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 493)?
+}
+
+priv fn make_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let end = path.len() - leaf(path).len() - 1
+    make_dirs(path[0..end].clone())?
+}
+
+/// Makes the move survive a power cut where the filesystem allows it. The new version is already
+/// in place, so a failure here is not a failed update.
+priv fn sync_parent(path: str) needs { std.sys.Fs } {
+    let _ = worked(try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_of(path))))
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } { let _ = worked(try std.sys.Fs.remove_tree(path)) }
+
+priv fn renamed(from: str, to: str) -> bool needs { std.sys.Fs } { worked(try std.sys.Fs.rename(from, to)) }
+
+priv fn exchanged(from: str, to: str) -> bool needs { std.sys.Fs } { worked(try std.sys.Fs.exchange(from, to)) }
+
+priv fn worked(result: Result<(), std.sys.IoError>) -> bool { result is .Ok(_) }

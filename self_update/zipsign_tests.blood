@@ -75,62 +75,50 @@ test "zipsign archive verifies only with its own name, key and bytes" {
     let other = std.crypto.ed25519_public([7; 32])
     verify_zipsign_tar(data, SIGNED_NAME, [key])?
     verify_zipsign_tar(data, SIGNED_NAME, [other, key])?
-    assert (try verify_zipsign_tar(data, "demo-1.0.1.tar.gz", [key])) is .Err(.VerificationFailed)
-    assert (try verify_zipsign_tar(data, SIGNED_NAME, [other])) is .Err(.VerificationFailed)
-    assert (try verify_zipsign_tar(data, SIGNED_NAME, [])) is .Err(.InvalidConfig)
+    assert (try verify_zipsign_tar(data, "demo-1.0.1.tar.gz", [key])) is .Err(.Untrusted { why: .Mismatch, .. })
+    assert (try verify_zipsign_tar(data, SIGNED_NAME, [other])) is .Err(.Untrusted { why: .Mismatch, .. })
+    assert (try verify_zipsign_tar(data, SIGNED_NAME, [])) is .Err(.InvalidConfig { .. })
     let changed = data.clone()
     changed[40] = changed[40] ^ 1
-    assert (try verify_zipsign_tar(changed, SIGNED_NAME, [key])) is .Err(.VerificationFailed)
+    assert (try verify_zipsign_tar(changed, SIGNED_NAME, [key])) is .Err(.Untrusted { why: .Mismatch, .. })
 }
 
 test "damaged or absent signature blocks are missing signatures" {
     let key = verifying_key(SIGNED_KEY)?
     let data = signed_archive()
-    assert (try verify_zipsign_tar([], SIGNED_NAME, [key])) is .Err(.SignatureMissing)
-    assert (try verify_zipsign_tar(data[0..data.len() - 1], SIGNED_NAME, [key])) is .Err(.SignatureMissing)
-    assert (try verify_zipsign_tar(std.compress.gzip.compress("plain"), SIGNED_NAME, [key])) is .Err(.SignatureMissing)
+    assert (try verify_zipsign_tar([], SIGNED_NAME, [key])) is .Err(.Untrusted { why: .Missing, .. })
+    assert (try verify_zipsign_tar(data[0..data.len() - 1], SIGNED_NAME, [key])) is .Err(.Untrusted { why: .Missing, .. })
+    assert (try verify_zipsign_tar(std.compress.gzip.compress("plain"), SIGNED_NAME, [key])) is .Err(.Untrusted { why: .Missing, .. })
     // Every byte of the offset, including values that point outside the file.
     for i in 0..16 {
         for b in std.bytes.of_str("f9z") {
             let bad = data.clone()
             bad[bad.len() - 30 + i] = b
-            assert (try verify_zipsign_tar(bad, SIGNED_NAME, [key])) is .Err(.SignatureMissing)
+            assert (try verify_zipsign_tar(bad, SIGNED_NAME, [key])) is .Err(.Untrusted { why: .Missing, .. })
         }
     }
-    assert (try verifying_key("c2hvcnQ=")) is .Err(.InvalidConfig)
+    assert (try verifying_key("c2hvcnQ=")) is .Err(.InvalidConfig { .. })
 }
 
 // A hijacked release feed: the version is new, the archive is an old one with a valid signature.
-priv layer Replayed: Http {
-    fn get(url: str, binary: bool, limit: u64) -> Response fails { Error } {
-        if binary { return Response { data: signed_archive() } }
+priv layer Replayed: Fetch {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error } {
+        if accept == .Binary { return Response { data: signed_archive() } }
         Response { data: std.bytes.of_str(r#"[{"tag_name":"v9.9.9","assets":[{"name":"demo-1.0.0.tar.gz","url":"https://example.org/demo"}]}]"#) }
     }
 }
 
 test "an old signed archive can't pass as a newer release" {
-    provide { std.sys.Host, Replayed } {
+    provide { std.sys.Host, Replayed, Verifier.Zipsign([verifying_key(SIGNED_KEY)?]) } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
-        let config = Config {
-            source: github("org", "repo"), install_path: temp.join("demo")?, bin_name: "demo"
-            selection: Selection { current_version: "2.0.0", target: "demo" }
-            member: "Demo.app/Contents/MacOS/demo", verifying_keys: [verifying_key(SIGNED_KEY)?]
-            show_output: false, no_confirm: true
-        }
-        let result = try {
-            let _ = update(config)?
-            "installed"
-        } catch {
-            std.sys.IoError { kind, .. } => "io $kind"
-            Error.VerificationFailed => "refused"
-            e => "failed $e"
-        }
-        assert result == "refused"
+        let config = test_config(org_repo(), temp.join("demo")?)
+        config.upgrade = .Major
+        config.asset = .Named(SIGNED_NAME)
+        assert (try update(config)) is .Err(.Untrusted { why: .Rejected { .. }, .. })
+        assert !std.sys.Fs.exists(config.destination.path())?
         // The same archive under the release it was signed for.
-        let release = Release { version: "1.0.0" }
-        let asset = ReleaseAsset { name: SIGNED_NAME, download_url: "https://example.org/demo" }
-        assert verified_download(config, release, asset)? == signed_archive()
+        Verifier.verify(Release { version: "1.0.0" }, asset(SIGNED_NAME), signed_archive())?
     }
 }
 

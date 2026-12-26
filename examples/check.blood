@@ -1,16 +1,24 @@
 namespace demo
 
-/// Read-only example. Does not download assets or modify the executable.
+/// Read-only: lists a public project's releases. Downloads no assets and changes no files.
 pub fn main() fails { self_update.Error, std.sys.IoError } {
     provide {
         std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
-        self_update.Native("")
+        self_update.Fetch.Anonymous
     } {
-        let source = self_update.github("jaemk", "self_update")
-        let releases = self_update.list_releases(source)?
-        let query = self_update.Selection { current_version: "0.0.0", target: self_update.get_target()?, strategy: .Latest }
-        if self_update.choose_latest_release(releases, query)? is .Some(r) {
-            std.sys.Stdio.write_out("Latest release: ${r.version}\n")?
+        let found = self_update.check(self_update.Config {
+            name: "self_update"
+            current_version: "0.0.0"
+            source: .Github { owner: "jaemk", repo: "self_update" }
+            platform: self_update.Platform.host()?
+            destination: .File { path: "/opt/demo/bin/demo" }
+            upgrade: .Major
+        })?
+        for s in found.skipped { std.sys.Stdio.write_out("Skipped ${s.version}: ${s.why}\n")? }
+        if found.update is .Some(plan) {
+            std.sys.Stdio.write_out("Latest release: ${plan.release.version} (${plan.asset.name})\n")?
+        } else {
+            std.sys.Stdio.write_out("No release for this platform\n")?
         }
     }
 }

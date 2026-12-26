@@ -171,7 +171,7 @@ priv fn scalar_is_canonical(s: [u8]) -> bool {
 }
 
 /// Verifies an Ed25519ph signature over a SHA-512 `prehash` with a context of at most 255 bytes.
-pub fn ed25519ph_verify(key: [u8; 32], context: [u8], prehash: [u8; 64], signature: [u8]) -> bool {
+priv fn ed25519ph_verify(key: [u8; 32], context: [u8], prehash: [u8; 64], signature: [u8]) -> bool {
     if signature.len != 64 || context.len > 255 { return false }
     let s = signature[32..64]
     if !scalar_is_canonical(s) { return false }

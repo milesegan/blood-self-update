@@ -1,121 +1,27 @@
 namespace self_update
 
-@derive(Copy, Eq, Show)
-pub enum Error {
-    InvalidConfig
-    InvalidResponse
-    InvalidVersion
-    ReleaseMissing
-    AssetMissing
-    UnsafeName
-    Transport
-    RateLimited
-    Http { status: u64 }
-    TooLarge
-    ChecksumMissing
-    ChecksumMismatch
-    UnsupportedDigest
-    InvalidArchive
-    MemberMissing
-    Declined
-    PageLimit
-    VerificationFailed
-    SignatureMissing
-}
-
-pub struct ReleaseAsset {
+pub struct Asset {
     pub name: str
-    pub download_url: str
-    pub digest: str = ""
+    pub url: str
+    /// `sha256:hex` or `sha512:hex`, when the listing gives one.
+    pub digest: Option<str> = .None
 }
 
 pub struct Release {
     pub version: str
     pub name: str = ""
     pub date: str = ""
-    pub body: str = ""
-    pub release_notes_url: str = ""
-    pub assets: Vec<ReleaseAsset> = []
+    pub notes: str = ""
+    pub notes_url: str = ""
     pub prerelease: bool = false
+    pub assets: Vec<Asset> = []
 }
 
-pub fn Release.has_target_asset(r: Release, target: str) -> bool {
-    for a in r.assets { if a.name.contains(target) { return true } }
-    false
-}
-
-pub fn Release.asset_for(r: Release, target: str, identifier: str) -> Option<ReleaseAsset> {
-    let arch = target.split("-")[0].clone()
-    let os = ""
-    for token in ["linux", "darwin", "windows", "freebsd", "netbsd", "openbsd", "android", "ios", "wasm"] {
-        if target.contains(token) {
-            os = token.clone()
-            break
-        }
-    }
-    let fallback: Option<ReleaseAsset> = .None
-    let named: Option<ReleaseAsset> = .None
-    for a in r.assets {
-        if is_sidecar(a.name) { continue }
-        if !identifier.is_empty() && !a.name.contains(identifier) { continue }
-        if a.name.contains(target) { return .Some(a.clone()) }
-        if fallback is .None && !arch.is_empty() && !os.is_empty() && a.name.contains(arch) && a.name.contains(os) {
-            fallback = .Some(a.clone())
-        }
-        if named is .None && !identifier.is_empty() { named = .Some(a.clone()) }
-    }
-    if fallback is .Some(_) { fallback } else { named }
-}
-
-@derive(Copy, Eq)
-pub enum Strategy {
-    Compatible
-    Latest
-}
-
-priv fn is_sidecar(name: str) -> bool {
-    let lower = std.text.ascii_lower_str(name)
-    for ext in [".sha256", ".sha512", ".sha1", ".md5", ".sig", ".asc", ".minisig", ".sha256sum", ".sha512sum", ".sha256.txt", ".sha512.txt", ".checksums.txt"] {
-        if lower.ends_with(ext) { return true }
-    }
-    false
-}
-
-pub struct Selection {
-    pub asset_name: str = ""
-    pub current_version: str
-    pub target: str
-    pub identifier: str = ""
-    pub strategy: Strategy = Strategy.Compatible
-    pub target_version: str = ""
-    pub include_prereleases: bool = true
-}
-
-pub fn choose_latest_release(releases: Vec<Release>, query: Selection) -> Option<Release> fails { Error } {
-    let current = semver.Version.parse(query.current_version) catch { _ => fail .InvalidVersion }
-    let pin = query.target_version.clone()
-    if pin.starts_with("v") { pin = pin[1..pin.len()].clone() }
-    let best = current.clone()
-    let compatible = false
-    let winner: Option<u64> = .None
-    for i in 0..releases.len() {
-        let r = releases[i]
-        if !query.target_version.is_empty() {
-            if r.version == pin { return .Some(r.clone()) }
-            continue
-        }
-        let v = semver.Version.parse(r.version) catch { semver.Error { .. } => continue }
-        if v <= current || (!query.include_prereleases && (r.prerelease || !v.pre.is_empty())) { continue }
-        let preferred = query.strategy == .Compatible && (version.bump_is_compatible(query.current_version, r.version) ?? false)
-        if (preferred && !compatible) || (preferred == compatible && v > best) {
-            best = v
-            compatible = preferred
-            winner = .Some(i)
-        }
-    }
-    if winner is .Some(i) { return .Some(releases[i].clone()) }
-    if !query.target_version.is_empty() { fail .ReleaseMissing }
-    .None
+/// What a source offers. Build one yourself to use a source this package doesn't read.
+pub struct Listing {
+    pub releases: Vec<Release>
+    /// The page limit was reached, so releases may be missing.
+    pub truncated: bool = false
 }
 
 priv fn clean(s: str) -> bool {
@@ -125,6 +31,6 @@ priv fn clean(s: str) -> bool {
     true
 }
 
-pub fn safe_name(s: str) -> bool {
+priv fn safe_name(s: str) -> bool {
     !s.is_empty() && s != "." && s != ".." && !s.contains("/") && !s.contains("\\") && !s.contains(":") && clean(s)
 }
