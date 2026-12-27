@@ -147,6 +147,7 @@ priv fn network_reason(kind: http.RequestError) -> str {
         .InvalidUrl { .. } => "invalid address"
         .InvalidHeader { .. } => "invalid header"
         .Insecure => "not an https address"
+        .PrivateAddress { .. } => "private address refused"
         .Downgrade { .. } => "redirected away from https"
         .BadRedirect { .. } => "invalid redirect"
         .TooManyRedirects { max } => "more than $max redirects"

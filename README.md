@@ -11,7 +11,7 @@ to it. Every call blocks until it finishes and nothing prompts or prints, so run
 background task if your program has a UI.
 
 HTTP and TLS come from Blood's own packages, so no external HTTP program is needed. Built with
-Blood 0.0.23. The release discovery and single-file installation started as a port of the Rust
+Blood 0.0.24. The release discovery and single-file installation started as a port of the Rust
 crate [self_update 1.4.0](https://docs.rs/self_update/1.4.0/self_update/).
 
 **Blood's TLS and cryptography are pre-alpha and unaudited, and so is the signature check here.

@@ -233,3 +233,7 @@ test "redirected listing uses final path but pins configured origin" {
         }
     }
 }
+
+test "private address refusals omit the resolved address" {
+    assert network_reason(.PrivateAddress { host: "example.org", addr: "127.0.0.1" }) == "private address refused"
+}
