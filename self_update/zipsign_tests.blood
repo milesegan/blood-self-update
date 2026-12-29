@@ -133,7 +133,7 @@ priv layer Replayed: Fetch {
 }
 
 test "an old signed archive can't pass as a newer release" {
-    provide { std.sys.Host, Inspector.None, Replayed, Verifier.Zipsign([verifying_key(SIGNED_KEY)?]) } {
+    provide { Progress.Silent, std.sys.Host, Inspector.None, Replayed, Verifier.Zipsign([verifying_key(SIGNED_KEY)?]) } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let config = test_config(org_repo(), temp.join("demo")?)

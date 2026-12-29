@@ -17,7 +17,7 @@ test "forge listing" {
 }
 
 test "invalid native URL fails before connecting" {
-    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+    provide { Progress.Silent, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
         assert try { let _ = Fetch.get("file:///tmp/test", .Binary, 50)?; false } catch {
             ConfigError.InvalidConfig { .. } => true
             _ => ?
@@ -27,7 +27,7 @@ test "invalid native URL fails before connecting" {
 }
 
 test "update installs once verified and otherwise leaves the program alone" {
-    provide { std.sys.Host, Fake, Inspector.None } {
+    provide { Progress.Silent, std.sys.Host, Fake, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let dest = temp.join("app")?
@@ -156,7 +156,7 @@ priv fn redirect(path: str, location: str) needs { http.ClientStubCtrl } fails {
 }
 
 test "native redirects keep binary bytes and strip cross-origin credentials" {
-    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+    provide { Progress.Silent, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         redirect("/start", "/next")?
         redirect("/next", "https://cdn.example/app?sig=abcd")?
         let bytes: Vec<u8> = [0, 255, 128, 10]
@@ -217,7 +217,7 @@ priv fn first_page(link: str) needs { http.ClientStubCtrl } fails { http.Invalid
 }
 
 test "forge follows same-origin cursor and rejects foreign links" {
-    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+    provide { Progress.Silent, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
         first_page(r#"<https://api.github.com/prev>; rel="prev", <?after=abc%2Fdef&limit=5>; rel="next""#)?
         http.ClientStubCtrl.on(.Get, .Target("/repos/a/b/releases?after=abc%2Fdef&limit=5"), 200, r#"[{"tag_name":"v1.0.1","assets":[]}]"#)
         assert list(.Github { owner: "a", repo: "b" }, 32)?.releases.len() == 1
@@ -233,7 +233,7 @@ test "forge follows same-origin cursor and rejects foreign links" {
 }
 
 test "redirected manifest uses final directory" {
-    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+    provide { Progress.Silent, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
         redirect("/old", "https://cdn.example/new/list.json")?
         http.ClientStubCtrl.on_get("/new/list.json", 200, r#"{"schema":1,"releases":[{"version":"1.0.0","assets":[{"name":"tool","url":"tool"}]}]}"#)
         let releases = list(.Manifest("https://example.org/old"), 32)?.releases
@@ -242,7 +242,7 @@ test "redirected manifest uses final directory" {
 }
 
 test "redirected listing uses final path but pins configured origin" {
-    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+    provide { Progress.Silent, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
         for host in ["api.github.com", "other.example"] {
             http.ClientStubCtrl.clear_routes()
             redirect("/repos/a/b/releases", "https://$host/new/releases")?

@@ -174,28 +174,36 @@ priv fn send(req: http.ClientRequest) -> Response needs { http.Client, std.sys.C
     response(move reply)?
 }
 
+priv fn fetch_response(req: http.ClientRequest, accept: Accept) -> Response
+    needs { std.sys.Clock, http.Client, Progress } fails { FetchError, ReleaseError } {
+    if accept == .Listing || !Progress.wants_transfers() { return send(req)? }
+    provide { MeasureDownload } { send(req)? }
+}
+
 /// HTTP/1.1 over Blood TLS 1.3 with system trust roots. Sends no credentials.
-pub layer Fetch.Anonymous: Fetch needs { std.sys.Clock, http.Client } {
+pub layer Fetch.Anonymous: Fetch needs { std.sys.Clock, http.Client, Progress } {
     fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { ConfigError, FetchError, ReleaseError } {
-        send(request(url, accept, limit, .None)?)?
+        fetch_response(request(url, accept, limit, .None)?, accept)?
     }
 }
 
 /// As `Fetch.Anonymous`, but sends `token` to `server`, such as `https://api.github.com`, and to
 /// no other origin, including after a redirect.
-pub layer Fetch.Bearer(move server: str, move token: str): Fetch needs { std.sys.Clock, http.Client } {
+pub layer Fetch.Bearer(move server: str, move token: str): Fetch needs { std.sys.Clock, http.Client, Progress } {
     fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { ConfigError, FetchError, ReleaseError } {
         let credentials = Credentials { origin: server.clone(), token: token.clone() }
-        send(request(url, accept, limit, .Some(credentials))?)?
+        fetch_response(request(url, accept, limit, .Some(credentials))?, accept)?
     }
 }
 
-priv fn download(asset: Asset, limit: std.NonZeroU64) -> Vec<u8> needs { Fetch }
+priv fn download(asset: Asset, limit: std.NonZeroU64) -> Vec<u8> needs { Fetch, Progress }
     fails { ConfigError, FetchError, ReleaseError } {
     check_asset(asset)?
+    Progress.report(.Downloading(asset.name.clone()))
     let bytes = Fetch.get(asset.url, .Binary, limit)?.data
     if bytes.len() > limit { fail .TooLarge { what: "the download", limit: limit } }
     if bytes.is_empty() { fail .Network { host: host_of(asset.url), reason: "empty download" } }
+    Progress.report(.Downloaded(bytes.len()))
     bytes
 }
 
@@ -254,4 +262,57 @@ pub fn list(from: Source, pages: std.NonZeroU64) -> Listing needs { Fetch } fail
         }
     }
     Listing { releases: result, truncated: true }
+}
+
+/// Scoped to a single sequential redirect chain. Count only the final successful body.
+@derive(Copy)
+priv struct TransferCount {
+    priv limit: u64 = 0
+    priv received: u64 = 0
+    priv total: Option<u64> = .None
+}
+
+priv fn drop_count(move count: std.sync.Mutex<TransferCount>) {
+    let _ = std.sync.Mutex.into_inner(move count)
+}
+
+priv fn body_size(reply: http.OpenedResponse) -> Option<u64> {
+    if reply.headers.contains("transfer-encoding") { return .None }
+    let values = reply.headers.get_all("content-length")
+    if values.len() != 1 { return .None }
+    let value = values[0].trim()
+    let n: Option<u64> = try http.content_length(value, 0, value.len())
+    n
+}
+
+priv layer MeasureDownload: http.Client needs { http.Client, Progress } {
+    let count: std.sync.Mutex<TransferCount> = std.sync.Mutex.new(TransferCount {})
+    defer drop_count(move count)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let reply = http.Client.open(req)?
+        let limit: u64 = if reply.status == 200 { req.max_response_bytes } else { 0 }
+        let total = body_size(reply)
+        count.with { mut c => c = TransferCount { limit: limit, total: total } }
+        reply
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let chunk = http.Client.read_body(mut handle, max_bytes)?
+        let n = chunk.data.len()
+        let done = chunk.done
+        if n > 0 {
+            let event: Option<Event> = count.with { mut c =>
+                if n > c.limit - c.received { return .None }
+                c.received += n
+                if c.total is .Some(size) && (c.received > size || (done && c.received != size)) {
+                    c.total = .None
+                }
+                .Some(.Transfer { received: c.received, total: c.total })
+            }
+            if event is .Some(e) { Progress.report(e) }
+        }
+        chunk
+    }
+    ..
 }

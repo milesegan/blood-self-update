@@ -108,6 +108,10 @@ priv fn offers(config: Config, release: Release) -> bool {
 }
 
 /// Looks for an update without downloading it.
-pub fn check(config: Config) -> Check needs { Fetch } fails { ConfigError, FetchError, ReleaseError } {
-    choose(config, list(config.source, config.limits.pages)?)?
+pub fn check(config: Config) -> Check needs { Fetch, Progress } fails { ConfigError, FetchError, ReleaseError } {
+    Progress.report(.Checking)
+    let found = choose(config, list(config.source, config.limits.pages)?)?
+    if found.update is .Some(plan) { Progress.report(.Available(plan.release.version.clone())) }
+    else { Progress.report(.NoUpdate(found.truncated)) }
+    found
 }

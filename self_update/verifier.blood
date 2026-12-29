@@ -20,7 +20,7 @@ pub layer Verifier.Zipsign(move keys: Vec<[u8; 32]>): Verifier {
 
 /// Requires a plain Ed25519 signature: 64 raw bytes in an asset named like this one plus `suffix`,
 /// such as `.sig`. It covers the bytes only, so it can't tell an old signed file from a new release.
-pub layer Verifier.Ed25519(move key: [u8; 32], move suffix: str): Verifier needs { Fetch } {
+pub layer Verifier.Ed25519(move key: [u8; 32], move suffix: str): Verifier needs { Fetch, Progress } {
     fn verify(release: Release, asset: Asset, data: [u8]) fails { ConfigError, FetchError, ReleaseError, TrustError } {
         let signature = companion(release, asset, "${asset.name}$suffix")?
         if signature.len() != 64 { fail .Untrusted { asset: asset.name.clone(), why: .Unsupported } }
@@ -45,7 +45,7 @@ pub layer Verifier.ListedDigest: Verifier {
 
 /// Requires a checksum file in the same release. `pattern` accepts `{{ asset }}` and
 /// `{{ version }}`. It finds damaged downloads, not a hijacked server.
-pub layer Verifier.SumsFile(move pattern: str): Verifier needs { Fetch } {
+pub layer Verifier.SumsFile(move pattern: str): Verifier needs { Fetch, Progress } {
     fn verify(release: Release, asset: Asset, data: [u8]) fails { ConfigError, FetchError, ReleaseError, TrustError } {
         let name = expand(pattern, [("asset", asset.name.clone()), ("version", release.version.clone())])?
         if name == asset.name { fail .InvalidConfig { field: "SumsFile", reason: "names the file being installed" } }
@@ -63,7 +63,7 @@ pub layer Verifier.Unverified: Verifier {
 }
 
 /// Downloads a small file that vouches for `asset`.
-priv fn companion(release: Release, asset: Asset, name: str) -> Vec<u8> needs { Fetch }
+priv fn companion(release: Release, asset: Asset, name: str) -> Vec<u8> needs { Fetch, Progress }
     fails { ConfigError, FetchError, ReleaseError, TrustError } {
     for item in release.assets { if item.name == name { return download(item, 1_048_576)? } }
     fail .Untrusted { asset: asset.name.clone(), why: .Missing }

@@ -21,7 +21,7 @@ test "find the app around an executable" {
 }
 
 test "a stacked inspector can refuse a verified bundle after the inner check accepts" {
-    provide { std.sys.Host, Inspector.None, AlsoInspect, Replayed, Verifier.Zipsign([verifying_key(SIGNED_KEY)?]) } {
+    provide { Progress.Silent, std.sys.Host, Inspector.None, AlsoInspect, Replayed, Verifier.Zipsign([verifying_key(SIGNED_KEY)?]) } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let app = temp.join("Installed.app")?
@@ -41,7 +41,7 @@ test "a stacked inspector can refuse a verified bundle after the inner check acc
 }
 
 test "a signed bundle can be inspected before it replaces the whole tree" {
-    provide { std.sys.Host, Inspector.None, Replayed, Verifier.Zipsign([verifying_key(SIGNED_KEY)?]) } {
+    provide { Progress.Silent, std.sys.Host, Inspector.None, Replayed, Verifier.Zipsign([verifying_key(SIGNED_KEY)?]) } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let app = temp.join("Installed.app")?
@@ -79,7 +79,7 @@ test "a signed bundle can be inspected before it replaces the whole tree" {
     }
 }
 
-priv fn install_bundle(app: str, name: str, data: [u8], limit: std.NonZeroU64) needs { std.sys.Fs, Inspector }
+priv fn install_bundle(app: str, name: str, data: [u8], limit: std.NonZeroU64) needs { std.sys.Fs, Inspector, Progress }
     fails { ConfigError, ReleaseError, TrustError, InstallError } {
     let config = test_config(org_repo(), "")
     config.destination = .Bundle { path: app.clone(), member: "Big.app" }
@@ -88,7 +88,7 @@ priv fn install_bundle(app: str, name: str, data: [u8], limit: std.NonZeroU64) n
 }
 
 test "large entries survive chunked decoding" {
-    provide { std.sys.Host, Inspector.None } {
+    provide { Progress.Silent, std.sys.Host, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         // Incompressible enough to span several input chunks.
@@ -115,7 +115,7 @@ test "large entries survive chunked decoding" {
 }
 
 test "refuse links, escapes, empty bundles and leave nothing staged" {
-    provide { std.sys.Host, Inspector.None } {
+    provide { Progress.Silent, std.sys.Host, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let app = temp.join("Big.app")?

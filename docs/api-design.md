@@ -19,13 +19,13 @@ let .Some(plan) = found.update else { return }
 let done = plan.download()?.install()?
 ```
 
-`self_update.update(config)?` does the same without stopping. It never prompts or prints.
+`self_update.update(config)?` does the same without stopping. Progress is silent by default.
 
 `main` chooses how to fetch and what to trust:
 
 ```blood
 provide {
-    std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
+    http.Client.Host, self_update.Progress.Silent,
     self_update.Fetch.Anonymous, self_update.Inspector.None,
     self_update.Verifier.Zipsign([self_update.verifying_key(PUBLIC_KEY)?])
 } { .. }
@@ -53,18 +53,18 @@ provide {
 ```blood
 pub fn list(source: Source, pages: std.NonZeroU64) -> Listing needs { Fetch } fails { ConfigError, FetchError, ReleaseError }
 pub fn choose(config: Config, listing: Listing) -> Check fails { ConfigError, ReleaseError }
-pub fn check(config: Config) -> Check needs { Fetch } fails { ConfigError, FetchError, ReleaseError }
+pub fn check(config: Config) -> Check needs { Fetch, Progress } fails { ConfigError, FetchError, ReleaseError }
 
-pub fn Plan.download(move plan: Plan) -> Verified needs { Fetch, Verifier } fails { ConfigError, FetchError, ReleaseError, TrustError }
-pub fn Verified.install(move v: Verified) -> Installed needs { std.sys.Fs, Inspector } fails { ReleaseError, TrustError, InstallError }
+pub fn Plan.download(move plan: Plan) -> Verified needs { Fetch, Verifier, Progress } fails { ConfigError, FetchError, ReleaseError, TrustError }
+pub fn Verified.install(move v: Verified) -> Installed needs { std.sys.Fs, Inspector, Progress } fails { ReleaseError, TrustError, InstallError }
 
 // `install` in two halves, to inspect the new version first.
-pub fn Verified.stage(move v: Verified) -> Staged needs { std.sys.Fs } fails { ReleaseError, InstallError }
+pub fn Verified.stage(move v: Verified) -> Staged needs { std.sys.Fs, Progress } fails { ReleaseError, InstallError }
 pub fn Staged.path(s: Staged) -> str
-pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs, Inspector } fails { TrustError, InstallError }
+pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs, Inspector, Progress } fails { TrustError, InstallError }
 pub fn Staged.discard(move s: Staged) needs { std.sys.Fs }
 
-pub fn update(config: Config) -> Option<Installed> needs { Fetch, Verifier, std.sys.Fs, Inspector } fails { ConfigError, FetchError, ReleaseError, TrustError, InstallError }
+pub fn update(config: Config) -> Option<Installed> needs { Fetch, Verifier, std.sys.Fs, Inspector, Progress } fails { ConfigError, FetchError, ReleaseError, TrustError, InstallError }
 pub fn can_replace(destination: Destination) -> bool needs { std.sys.Fs }
 pub fn rollback(destination: Destination) needs { std.sys.Fs } fails { ConfigError, InstallError }
 
@@ -202,6 +202,26 @@ pub struct Response { pub data: Vec<u8>, pub final_url: str = "", pub next: Opti
 
 `Fetch` replaces `Http`, which is easily confused with the `http` package.
 
+## Progress
+
+```blood
+pub shareable service Progress default Progress.Silent {
+    fn report(event: Event)
+    fn wants_transfers() -> bool { true }
+}
+```
+
+Each phase reports its own events. `choose` remains pure and failures use the existing error
+types. The application provides the same observer to the update, the built-in fetch layers
+and the verifiers that fetch companions. `Progress.Terminal` needs `std.sys.Stdio` and
+`std.sys.Clock`. `Progress.Silent` opts out of per-read accounting.
+
+For binary requests the built-in layers wrap `http.Client` for one redirect chain. The
+wrapper observes successful body reads and reports cumulative counts after releasing its
+lock. The HTTP client retains responsibility for deadlines, redirects, credentials, byte
+limits and closing each body. `http.Client.Live` reads incrementally. The final download
+still lives in memory so verification precedes extraction.
+
 ## Staged inspection
 
 ```blood
@@ -307,5 +327,4 @@ matching asset.
 
 ## Not in this version
 
-Signed manifests, streaming downloads to disk, Windows replacement, zstd and progress
-reporting. `Verified` hides its storage, so streaming can be added without another API break.
+Signed manifests, streaming downloads to disk, Windows replacement, and zstd. `Verified` hides its storage, so streaming can be added without another API break.

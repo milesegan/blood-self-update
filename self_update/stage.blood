@@ -19,7 +19,8 @@ pub linear struct Staged {
 pub fn Staged.path(s: Staged) -> str { s.root.clone() }
 
 /// Unpacks the update beside the destination.
-pub fn Verified.stage(move v: Verified) -> Staged needs { std.sys.Fs } fails { ReleaseError, InstallError } {
+pub fn Verified.stage(move v: Verified) -> Staged needs { std.sys.Fs, Progress } fails { ReleaseError, InstallError } {
+    Progress.report(.Staging)
     try { unpack(v.plan, v.data)? } catch {
         std.sys.IoError { kind, path } => fail .Io { step: "stage", cause: std.sys.IoError { kind: kind, path: path } }
         e => fail e
@@ -86,15 +87,26 @@ priv fn file_mode(path: str, executable: bool) -> u32 needs { std.sys.Fs } fails
 /// Runs the Inspector, then replaces the installation and optionally keeps the old version.
 /// A failure leaves the installed version as it was. If the old one can neither be kept nor
 /// restored, the update stands and `previous` is `.None`. A running program keeps its open files.
-pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs, Inspector } fails { TrustError, InstallError } {
+pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs, Inspector, Progress }
+    fails { TrustError, InstallError } {
+    let done = replace_staged(move s)?
+    // Observers may restart the program as soon as they see Installed.
+    Progress.report(.Installed(done.version.clone()))
+    done
+}
+
+priv fn replace_staged(move s: Staged) -> Installed needs { std.sys.Fs, Inspector, Progress }
+    fails { TrustError, InstallError } {
     let Staged { dir, root, destination, keep_previous, version, asset } = move s
     defer remove_quiet(dir)
+    Progress.report(.Inspecting)
     Inspector.inspect(root, destination) catch {
         std.sys.IoError { kind, path } => fail .Io { step: "inspect", cause: std.sys.IoError { kind: kind, path: path } }
         why => fail .Untrusted { asset: asset, why: why }
     }
     let path = destination.path()
     let is_dir = !(destination is .File { .. })
+    Progress.report(.Installing)
     let previous = try { swap(dir, root, path, is_dir, keep_previous)? } catch {
         std.sys.IoError { kind, path: at } => fail .Io { step: "install", cause: std.sys.IoError { kind: kind, path: at } }
         e => fail e

@@ -7,8 +7,8 @@ Lets a Blood program find, verify and install its own updates. It can replace
 
 Releases can come from GitHub, GitLab, Gitea, Gitee, an S3 bucket or a JSON manifest. Archives
 can be required to carry a publisher signature. The replaced version is kept so you can go back
-to it. Every call blocks until it finishes and nothing prompts or prints, so run updates in a
-background task if your program has a UI.
+to it. Calls block until they finish. Run updates in a background task if your program has a UI.
+Progress is silent by default.
 
 HTTP and TLS come from Blood's own packages, so no external HTTP program is needed. Built with
 Blood 0.0.26. The release discovery and single-file installation started as a port of the Rust
@@ -49,10 +49,10 @@ priv const PUBLISHER: str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
 /// Replaces a single executable. Edit the names before you run it.
 pub fn main() fails {
     self_update.ConfigError, self_update.FetchError, self_update.ReleaseError,
-    self_update.TrustError, self_update.InstallError, std.sys.IoError
+    self_update.TrustError, self_update.InstallError
 } {
     provide {
-        std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
+        http.Client.Host, self_update.Progress.Terminal,
         self_update.Fetch.Anonymous, self_update.Inspector.None,
         self_update.Verifier.Zipsign([self_update.verifying_key(PUBLISHER)?])
     } {
@@ -64,10 +64,7 @@ pub fn main() fails {
             destination: .File { path: "/opt/demo/bin/demo" }
             asset: .Named("demo-{{ version }}-{{ target }}.tar.gz")
         }
-        let .Some(plan) = self_update.check(config)?.update else { return }
-        std.sys.Stdio.write_out("Installing ${plan.release.version}\n")?
-        let done = plan.download()?.install()?
-        std.sys.Stdio.write_out("Installed ${done.path}\n")?
+        let _ = self_update.update(config)?
     }
 }
 ```
@@ -94,7 +91,7 @@ POSIX exec, keeps the environment and prepends the program name. To limit how of
 ## Replace a macOS app
 
 Replacing only the executable inside an app breaks its code signature, so replace the bundle.
-Provide the same host, HTTP, fetch and verifier layers as above. This example supplies its
+Provide the same host, progress, fetch and verifier layers as above. This example supplies its
 own inspector. Replace `com.example.demo` and `TEAMID` with your bundle and team identifiers.
 
 ```blood
@@ -103,7 +100,7 @@ namespace demo.bundle
 /// Replaces the macOS app that `executable` runs from. `.None` when it can't be replaced or
 /// nothing newer fits.
 pub fn update_app(executable: str) -> Option<self_update.Installed>
-    needs { self_update.Fetch, self_update.Verifier, std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { self_update.Fetch, self_update.Verifier, self_update.Progress, std.sys.Env, std.sys.Fs, std.sys.Process }
     fails {
         self_update.ConfigError, self_update.FetchError, self_update.ReleaseError,
         self_update.TrustError, self_update.InstallError
@@ -211,13 +208,46 @@ A refusal (`Distrust`) becomes `TrustError.Untrusted` with the original asset na
 A `std.sys.IoError` becomes `InstallError.Io` with step `"inspect"`. Either failure removes
 the staged files and leaves the installation and its previous version alone.
 
+## Download progress
+
+Provide `Progress.Terminal` for phase messages on stderr and a live byte count on a terminal.
+The display refreshes up to ten times a second and shows a percentage when the response
+has a usable `Content-Length`. Redirected stderr gets one line per phase. Use `Progress.Silent`
+to disable output. Both layers work with the same update code.
+
+For a GUI or logger, supply your own `Progress` layer. Its infallible `report(event: Event)`
+runs synchronously. Keep it quick and forward events to the UI thread if needed.
+Use a separate observer per concurrent update to keep their counters distinct.
+
+| Event | Meaning |
+|---|---|
+| `Checking`, then `Available { version }` or `NoUpdate { truncated }` | A check started and returned a plan or no selection. A truncated search may have missed a release. |
+| `Downloading { asset }` | Start a fresh counter for this file. |
+| `Transfer { received, total }` | Cumulative bytes read so far. `total` is `Option<u64>` and may be `.None`. |
+| `Downloaded { bytes }` | The complete file passed the download size and nonempty checks. |
+| `Verifying` | The verifier may download a separate signature or checksum with its own counter. |
+| `Staging`, `Inspecting`, `Installing`, `Installed { version }` | Unpack, inspect, replace and report success after staging cleanup. |
+
+`check`, `download`, `stage` and `commit` report their own phases, so manual workflows see the
+same events as `update`. `choose` stays pure. A failure stops the sequence and propagates through
+the normal typed errors. Use `Downloaded` to identify completion even if a server advertises a size.
+
+Add `Progress` to the `needs` of helpers that call these operations. Provide it alongside the
+fetch and verifier layers so they share the same observer. The library reports download
+start and completion even with a custom `Fetch`. To report intermediate counts, check
+`Progress.wants_transfers()` and report `Transfer` while reading a successful binary response.
+The method defaults to true. Return false for a phase-only observer.
+
 ## Connect
 
 - `Fetch.Anonymous` sends no credentials. It connects directly over public IPv4 with HTTP/1.1 and
   TLS 1.3, and follows up to eight HTTPS redirects within five minutes.
 - `Fetch.Bearer("https://api.github.com", token)` is for private releases. The token goes only to
   that exact origin, including the port, and is dropped on redirects elsewhere.
-- Provide one `http.ClientFetch` around the whole update to reuse parsed trust roots.
+- Use `http.Client.Host` at the program root for live progress. It provides `std.sys.Host`,
+  `std.tasks.PoolTasks`, `http.DnsLookup` and `http.Client.Live`. If you already provide the
+  other three, use `http.Client.Live` directly. The older `http.ClientFetch` buffers the
+  response before the first read, so its events cannot track the network transfer.
 - For a proxy, private addresses or another trust policy, write your own `Fetch` layer.
 
 ## Limits and failures
@@ -271,8 +301,8 @@ handle enough variants first that only one error type remains.
 
 ## Not included
 
-Windows self-replacement, code signing, zipsign for `.zip`, symlinks in archives, progress
-reporting and signed AWS requests. Of the Rust crate's API, the Cargo macros and async client
+Windows self-replacement, code signing, zipsign for `.zip`, symlinks in archives and signed
+AWS requests. Of the Rust crate's API, the Cargo macros and async client
 are also left out.
 
 ## Work on it

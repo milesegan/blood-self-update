@@ -19,7 +19,7 @@ priv layer AlsoInspect: Inspector needs { Inspector } {
 }
 
 test "update inspects before replacement and preserves the existing backup on refusal" {
-    provide { std.sys.Host, Fake, Verifier.Unverified, RefuseNew, AlsoInspect } {
+    provide { RecordEvents, std.sys.Host, Fake, Verifier.Unverified, RefuseNew, AlsoInspect } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = temp.join("app")?
@@ -30,6 +30,9 @@ test "update inspects before replacement and preserves the existing backup on re
             TrustError.Untrusted { asset: "app-x86_64-linux", why: .Rejected("saw staged version") } => true
             _ => ?
         }
+        let events = Recorded.take()
+        assert events.pop()? == .Inspecting
+        assert !events.contains(.Installing)
         assert std.sys.Fs.read_text(path)? == "old" && std.sys.Fs.read_text(backup)? == "older"
         assert listing(temp.path())? == ".app.previous app"
     }
@@ -43,7 +46,7 @@ priv layer CannotLaunch: std.sys.Process needs { std.sys.Process } {
 }
 
 test "direct commit cleans up after an inspection I/O failure" {
-    provide { std.sys.Host, CannotLaunch, Inspector.Codesign("anchor apple generic") } {
+    provide { Progress.Silent, std.sys.Host, CannotLaunch, Inspector.Codesign("anchor apple generic") } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let config = test_config(org_repo(), temp.join("app")?)
@@ -103,7 +106,7 @@ test "codesign rejects invalid requirements before running an update" {
 
 test "macOS codesign enforces the identifier on a staged executable" {
     if !(std.os.target() is .MacOs) { return }
-    provide { std.sys.Host } {
+    provide { Progress.Silent, std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         // Sign only a private copy of this test executable. No signing identity or network needed.

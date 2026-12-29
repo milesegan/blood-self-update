@@ -6,10 +6,10 @@ priv const PUBLISHER: str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
 /// Replaces a single executable. Edit the names before you run it.
 pub fn main() fails {
     self_update.ConfigError, self_update.FetchError, self_update.ReleaseError,
-    self_update.TrustError, self_update.InstallError, std.sys.IoError
+    self_update.TrustError, self_update.InstallError
 } {
     provide {
-        std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
+        http.Client.Host, self_update.Progress.Terminal,
         self_update.Fetch.Anonymous, self_update.Inspector.None,
         self_update.Verifier.Zipsign([self_update.verifying_key(PUBLISHER)?])
     } {
@@ -21,9 +21,6 @@ pub fn main() fails {
             destination: .File { path: "/opt/demo/bin/demo" }
             asset: .Named("demo-{{ version }}-{{ target }}.tar.gz")
         }
-        let .Some(plan) = self_update.check(config)?.update else { return }
-        std.sys.Stdio.write_out("Installing ${plan.release.version}\n")?
-        let done = plan.download()?.install()?
-        std.sys.Stdio.write_out("Installed ${done.path}\n")?
+        let _ = self_update.update(config)?
     }
 }

@@ -41,7 +41,7 @@ test "listed and pinned digests" {
 }
 
 test "checksum file by pattern" {
-    provide { Files([("https://host/app-1.2.0.sums", std.bytes.of_str("$HELLO  app\n"))]) } {
+    provide { Progress.Silent, Files([("https://host/app-1.2.0.sums", std.bytes.of_str("$HELLO  app\n"))]) } {
         provide { Verifier.SumsFile("{{ asset }}-{{ version }}.sums") } {
             assert refused("hello")? is .None
             assert refused("other")? is .Some(.Mismatch)
@@ -61,7 +61,7 @@ test "checksum file by pattern" {
 }
 
 test "companion metadata, transport and trust failures stay distinct" {
-    provide { Files([]), Verifier.SumsFile("app-1.2.0.sums") } {
+    provide { Progress.Silent, Files([]), Verifier.SumsFile("app-1.2.0.sums") } {
         let release = signed_release()
         assert try { Verifier.verify(release, asset("app"), "hello")?; false } catch {
             FetchError.Network { .. } => true
@@ -81,7 +81,7 @@ test "companion metadata, transport and trust failures stay distinct" {
 }
 
 test "unsafe companion names never reach the fetch layer" {
-    provide { Files([]), Verifier.SumsFile("../sums") } {
+    provide { Progress.Silent, Files([]), Verifier.SumsFile("../sums") } {
         let release = Release { version: "1.2.0", assets: [asset("app"), asset("../sums")] }
         assert try { Verifier.verify(release, asset("app"), "hello")?; false } catch {
             ReleaseError.UnsafeName { .. } => true
@@ -95,7 +95,7 @@ test "detached Ed25519 signature" {
     let key = std.crypto.ed25519_public(seed)
     let other = std.crypto.ed25519_public([9; 32])
     let signature = std.crypto.ed25519_sign(seed, std.bytes.of_str("hello"))
-    provide { Files([("https://host/app.sig", signature)]) } {
+    provide { Progress.Silent, Files([("https://host/app.sig", signature)]) } {
         provide { Verifier.Ed25519(key, ".sig") } {
             assert refused("hello")? is .None
             assert refused("other")? is .Some(.Mismatch)
@@ -103,7 +103,7 @@ test "detached Ed25519 signature" {
         provide { Verifier.Ed25519(other, ".sig") } { assert refused("hello")? is .Some(.Mismatch) }
         provide { Verifier.Ed25519(key, ".minisig") } { assert refused("hello")? is .Some(.Missing) }
     }
-    provide { Files([("https://host/app.sig", std.bytes.of_str("short"))]), Verifier.Ed25519(key, ".sig") } {
+    provide { Progress.Silent, Files([("https://host/app.sig", std.bytes.of_str("short"))]), Verifier.Ed25519(key, ".sig") } {
         assert refused("hello")? is .Some(.Unsupported)
     }
 }

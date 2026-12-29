@@ -3,7 +3,7 @@ namespace demo.bundle
 /// Replaces the macOS app that `executable` runs from. `.None` when it can't be replaced or
 /// nothing newer fits.
 pub fn update_app(executable: str) -> Option<self_update.Installed>
-    needs { self_update.Fetch, self_update.Verifier, std.sys.Env, std.sys.Fs, std.sys.Process }
+    needs { self_update.Fetch, self_update.Verifier, self_update.Progress, std.sys.Env, std.sys.Fs, std.sys.Process }
     fails {
         self_update.ConfigError, self_update.FetchError, self_update.ReleaseError,
         self_update.TrustError, self_update.InstallError

@@ -1,0 +1,252 @@
+namespace self_update
+
+priv service Recorded {
+    fn take() -> Vec<Event>
+}
+
+priv fn drop_events(move events: std.sync.Mutex<Vec<Event>>) {
+    let _ = std.sync.Mutex.into_inner(move events)
+}
+
+priv layer RecordEvents: Progress, Recorded {
+    let events: std.sync.Mutex<Vec<Event>> = std.sync.Mutex.new<Vec<Event>>([])
+    defer drop_events(move events)
+
+    fn report(event: Event) {
+        events.with { mut log => log.push(event.clone()) }
+    }
+    fn take() -> Vec<Event> {
+        events.with { mut log => std.mem.take(mut log) }
+    }
+}
+
+/// Only forward transfer events observed while the stub still owns a live response body.
+priv layer DuringRead: Progress needs { Progress, http.ClientStubCtrl } {
+    fn report(event: Event) {
+        if event is .Transfer { .. } && http.ClientStubCtrl.open_body_count() != 1 { return }
+        Progress.report(event)
+    }
+}
+
+test "transfer reports actual reads, ignores redirect bodies and resets for each asset" {
+    provide { RecordEvents, DuringRead, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+        http.ClientStubCtrl.set_chunk_size(2)
+        let redirect_headers = http.ClientHeaders.new()
+        redirect_headers.set("Location", "/final?token=secret")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/app"), 302, move redirect_headers, [0]))
+        let headers = http.ClientHeaders.new()
+        headers.set("Content-Length", "5")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Target("/final?token=secret"), 200, move headers, [1, 2, 3, 4, 5]))
+        assert download(asset("app"), 5)? == [1, 2, 3, 4, 5]
+        let expected: Vec<Event> = [
+            .Downloading("app"),
+            .Transfer { received: 2, total: .Some(5) },
+            .Transfer { received: 4, total: .Some(5) },
+            .Transfer { received: 5, total: .Some(5) },
+            .Downloaded(5)
+        ]
+        assert Recorded.take() == expected
+        http.ClientStubCtrl.on_get("/app.sig", 200, "sig")
+        assert companion(signed_release(), asset("app"), "app.sig")? == std.bytes.of_str("sig")
+        let unknown: Vec<Event> = [
+            .Downloading("app.sig"),
+            .Transfer { received: 2, total: .None },
+            .Transfer { received: 3, total: .None },
+            .Downloaded(3)
+        ]
+        assert Recorded.take() == unknown
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "over-limit and HTTP error bodies never report download completion" {
+    provide { RecordEvents, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+        http.ClientStubCtrl.set_chunk_size(2)
+        http.ClientStubCtrl.on_get("/big", 200, "large")
+        assert try { let _ = download(asset("big"), 2)?; false } catch {
+            ReleaseError.TooLarge { .. } => true
+            _ => ?
+        }
+        let partial: Vec<Event> = [.Downloading("big"), .Transfer { received: 2, total: .None }]
+        assert Recorded.take() == partial
+        http.ClientStubCtrl.on_get("/missing", 404, "error")
+        assert try { let _ = download(asset("missing"), 10)?; false } catch {
+            FetchError.HttpStatus { status: 404, .. } => true
+            _ => ?
+        }
+        assert Recorded.take() == [Event.Downloading("missing")]
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "update reports each phase once and stops on verifier refusal or no update" {
+    provide { RecordEvents, std.sys.Host, Fake, Inspector.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = test_config(org_repo(), temp.join("app")?)
+        let expected: Vec<Event> = [
+            .Checking, .Available("1.2.3"), .Downloading("app-x86_64-linux"), .Downloaded(5), .Verifying
+        ]
+        provide { Verifier.Pinned("sha256:00") } {
+            assert try { let _ = update(config)?; false } catch {
+                TrustError.Untrusted { .. } => true
+                _ => ?
+            }
+            assert Recorded.take() == expected
+        }
+        provide { Verifier.Unverified } {
+            let _ = update(config)?
+            expected.push(.Staging)
+            expected.push(.Inspecting)
+            expected.push(.Installing)
+            expected.push(.Installed("1.2.3"))
+            assert Recorded.take() == expected
+            config.current_version = "1.2.3"
+            assert update(config)? is .None
+            assert Recorded.take() == [Event.Checking, Event.NoUpdate(false)]
+        }
+    }
+}
+
+test "terminal transfer displays percentages only when the total is usable" {
+    assert transfer_text(1, .Some(4)) == "1 / 4 bytes (25%)"
+    assert transfer_text(5, .Some(5)) == "5 / 5 bytes (100%)"
+    assert transfer_text(5, .None) == "5 bytes"
+    assert transfer_text(5, .Some(0)) == "5 bytes"
+    assert transfer_text(5, .Some(4)) == "5 bytes"
+}
+
+priv layer BrokenTerminal: std.sys.Stdio needs { std.sys.Stdio } {
+    fn is_tty(fd: i32) -> bool { fd == 2 }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "<stderr>")
+    }
+    ..
+}
+
+test "a terminal write failure cannot interrupt a download" {
+    provide { std.sys.SystemStdio, BrokenTerminal, std.sys.Clock.Fixed, Progress.Terminal,
+              http.Client.Stub(.empty()), Fetch.Anonymous } {
+        assert Progress.wants_transfers()
+        http.ClientStubCtrl.set_chunk_size(1)
+        http.ClientStubCtrl.on_get("/app", 200, "abc")
+        assert download(asset("app"), 3)? == std.bytes.of_str("abc")
+    }
+}
+
+test "listing bytes stay out of progress and an ambiguous length is unknown" {
+    provide { RecordEvents, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Bearer("https://host", "secret") } {
+        http.ClientStubCtrl.on_get("/list", 200, "[]")
+        let _ = Fetch.get("https://host/list", .Listing, 10)?
+        assert Recorded.take().is_empty()
+        let headers = http.ClientHeaders.new()
+        headers.set("Content-Length", "3")?
+        headers.set("Transfer-Encoding", "chunked")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/app"), 200, move headers, [1, 2, 3]))
+        let _ = download(asset("app"), 3)?
+        let expected: Vec<Event> = [.Downloading("app"), .Transfer { received: 3, total: .None }, .Downloaded(3)]
+        assert Recorded.take() == expected
+    }
+}
+
+/// An observer can react immediately to Installed, even before commit returns.
+priv layer AfterCleanup(move parent: str): Progress needs { Progress, std.sys.Fs } {
+    fn report(event: Event) {
+        if event is .Installed { .. } && (listing(parent) ?? "") != "app" { return }
+        Progress.report(event)
+    }
+}
+
+test "manual commit reports success only after removing staging" {
+    provide { std.sys.Host, RecordEvents, Inspector.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = test_config(org_repo(), temp.join("app")?)
+        provide { AfterCleanup(temp.path().clone()) } {
+            let staged = verified(config, "app", "new")?.stage()?
+            let _ = Staged.commit(move staged)?
+        }
+        let expected: Vec<Event> = [.Staging, .Inspecting, .Installing, .Installed("2.0.0")]
+        assert Recorded.take() == expected
+    }
+}
+
+test "an interrupted download reports only the bytes read and closes its handle" {
+    provide { RecordEvents, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+        let headers = http.ClientHeaders.new()
+        headers.set("Content-Length", "10")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: .Exact("/app")
+            reply: .BodyErr { headers: headers, prefix: [1, 2], kind: .BodyRead("cut short") }
+        })
+        assert try { let _ = download(asset("app"), 10)?; false } catch {
+            FetchError.Network { .. } => true
+            _ => ?
+        }
+        let expected: Vec<Event> = [.Downloading("app"), .Transfer { received: 2, total: .Some(10) }]
+        assert Recorded.take() == expected
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "unusable content lengths never become progress totals" {
+    provide { RecordEvents, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+        for length in ["0", "1", "5", "unknown", "18446744073709551616"] {
+            http.ClientStubCtrl.clear_routes()
+            let headers = http.ClientHeaders.new()
+            headers.set("Content-Length", length)?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/app"), 200, move headers, [1, 2]))
+            let _ = download(asset("app"), 10)?
+            let expected: Vec<Event> = [.Downloading("app"), .Transfer { received: 2, total: .None }, .Downloaded(2)]
+            assert Recorded.take() == expected
+        }
+    }
+}
+
+priv service Captured {
+    fn text() -> str
+}
+
+priv fn drop_output(move output: std.sync.Mutex<str>) {
+    let _ = std.sync.Mutex.into_inner(move output)
+}
+
+priv layer CaptureProgress(move tty: bool): std.sys.Stdio, Captured {
+    let output: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    defer drop_output(move output)
+
+    fn is_tty(fd: i32) -> bool { tty && fd == 2 }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) {
+        let text = std.text.from_utf8_slice(bytes) ?? "invalid UTF-8"
+        output.with { mut log => log.push(text) }
+    }
+    fn text() -> str { output.with { mut log => log.clone() } }
+    fn read_in(mut into: std.bytes.Bytes) -> u64 { 0 }
+    fn write_out(bytes: [u8]) {}
+    fn write_err_bytes(bytes: [u8]) {}
+    fn eprintln(s: str) {}
+}
+
+test "terminal throttles redraws but always finishes the line" {
+    provide { CaptureProgress(true), std.sys.Clock.Test, Progress.Terminal } {
+        Progress.report(.Downloading("app"))
+        Progress.report(.Transfer { received: 1, total: .Some(4) })
+        Progress.report(.Transfer { received: 2, total: .Some(4) })
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 100_000_000 })
+        Progress.report(.Transfer { received: 3, total: .Some(4) })
+        Progress.report(.Downloaded(4))
+        let log = Captured.text()
+        assert log.contains("(25%)") && !log.contains("(50%)") && log.contains("(75%)")
+        assert log.ends_with("Downloaded 4 bytes\n")
+    }
+}
+
+test "redirected progress is plain text without per-read updates" {
+    provide { CaptureProgress(false), std.sys.Clock.Fixed, Progress.Terminal } {
+        assert !Progress.wants_transfers()
+        Progress.report(.Downloading("app"))
+        Progress.report(.Transfer { received: 1, total: .None })
+        Progress.report(.Downloaded(2))
+        assert Captured.text() == "Downloading app\nDownloaded 2 bytes\n"
+    }
+}
