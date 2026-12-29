@@ -151,3 +151,99 @@ test "refuse links, escapes, empty bundles and leave nothing staged" {
         assert !can_replace(.File { path: "relative" })
     }
 }
+
+priv layer StreamingFiles: std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        assert how != .Append
+        std.sys.Fs.open(path, how)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        assert bytes.len <= BUNDLE_CHUNK
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "bundle extraction streams bounded writes without reopening files" {
+    provide { Progress.Silent, std.sys.Host, Inspector.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = temp.join("Big.app")?
+        let body = "x"
+        while body.len() <= BUNDLE_CHUNK { body = "$body$body" }
+        let data = bundle_archive([
+            bundle_file("Big.app/empty", "", 420)
+            bundle_file("Other.app/ignored", "skip", 420)
+            (tar.Header { path: "./Big.app/bin/", kind: .Directory }, "")
+            bundle_file("Big.app/bin/tool", body, 493)
+        ])?
+        assert data.len() < BUNDLE_CHUNK
+        provide { StreamingFiles } { install_bundle(app, "big.tgz", data, 1048576)? }
+        assert std.sys.Fs.read("$app/empty")?.is_empty()
+        assert listing(app)? == "bin empty"
+        assert std.sys.Fs.read_text("$app/bin/tool")? == body && mode("$app/bin/tool")? == 493
+    }
+}
+
+priv layer FailBundleClose(move fail_sync: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if fail_sync { fail std.sys.io(.Denied, "sync") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let file = try { std.sys.Fs.stat_fd(fd)?.kind == .File } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close(move fd)?
+        if file { fail std.sys.io(.Denied, "close") }
+    }
+    ..
+}
+
+test "bundle close errors abort staging and preserve an earlier sync error" {
+    provide { Progress.Silent, std.sys.Host, Inspector.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = temp.join("Big.app")?
+        let data = bundle_archive([bundle_file("Big.app/empty", "", 420)])?
+        for fail_sync in [false, true] {
+            let expected = if fail_sync { "sync" } else { "close" }
+            provide { FailBundleClose(fail_sync) } {
+                assert try { install_bundle(app, "big.tgz", data, 65536)?; false } catch {
+                    InstallError.Io { step: "stage", cause } => cause.path == expected
+                    _ => ?
+                }
+            }
+            assert listing(temp.path())?.is_empty()
+        }
+    }
+}
+
+test "a partial entry, bad gzip trailer or late nonzero tar padding aborts staging" {
+    provide { Progress.Silent, std.sys.Host, Inspector.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = temp.join("Big.app")?
+        std.sys.Fs.make_dir_all(app)?
+        std.sys.write_text("$app/live", "original")?
+        let bytes: Vec<u8> = []
+        let writer = tar.Writer.new()
+        let (header, body) = bundle_file("Big.app/tool", "payload", 493)
+        writer.write_entry(header, std.bytes.of_str(body), mut bytes)?
+        writer.finish(mut bytes)?
+        // A valid gzip stream ending while the output descriptor is still open.
+        let partial = std.compress.gzip.compress(bytes[0..515])
+        // End markers and the invalid tail arrive in different decoder steps.
+        while bytes.len() <= BUNDLE_CHUNK { bytes.push(0) }
+        let corrupt = std.compress.gzip.compress(bytes)
+        let crc = corrupt.len() - 8
+        corrupt[crc] ^= 1
+        bytes.push(1)
+        let trailing = std.compress.gzip.compress(bytes)
+        for data in [partial, corrupt, trailing] {
+            assert try { install_bundle(app, "big.tgz", data, 1048576)?; false } catch {
+                ReleaseError.BadArchive { .. } => true
+                _ => ?
+            }
+            assert listing(temp.path())? == "Big.app" && std.sys.Fs.read_text("$app/live")? == "original"
+        }
+    }
+}
