@@ -312,54 +312,75 @@ pub fn list(from: Source, pages: std.NonZeroU64) -> Listing needs { Fetch } fail
     Listing { releases: result, truncated: true }
 }
 
-/// Scoped to a single sequential redirect chain. Count only the final successful body.
+// One tracker per sequential redirect chain. Redirect bodies arrive while
+// waiting for the next response. Only a 200 response starts a counter.
 @derive(Copy)
-priv struct TransferCount {
-    priv limit: u64 = 0
-    priv received: u64 = 0
-    priv total: Option<u64> = .None
+priv enum TransferState {
+    Waiting
+    Receiving { limit: u64, received: u64, total: Option<u64> }
+    Finished
+    Failed
 }
 
-priv fn drop_count(move count: std.sync.Mutex<TransferCount>) {
-    let _ = std.sync.Mutex.into_inner(move count)
+priv fn drop_transfer(move state: std.sync.Mutex<TransferState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
 }
 
-priv fn body_size(reply: http.OpenedResponse) -> Option<u64> {
+priv fn body_size(reply: http.OpenedResponse, limit: u64) -> Option<u64> {
     if reply.headers.contains("transfer-encoding") { return .None }
     let values = reply.headers.get_all("content-length")
     if values.len() != 1 { return .None }
     let value = values[0].trim()
     let n: Option<u64> = try http.content_length(value, 0, value.len())
-    n
+    if n is .Some(size) && size > 0 && size <= limit { n } else { .None }
+}
+
+priv fn TransferState.opened(reply: http.OpenedResponse, limit: u64) -> TransferState {
+    if reply.status == 200 { return .Receiving { limit: limit, received: 0, total: body_size(reply, limit) } }
+    if http.is_redirect(reply.status) { .Waiting } else { .Failed }
+}
+
+priv fn TransferState.read(mut state: TransferState, bytes: u64, done: bool) -> Option<Event> {
+    let .Receiving { limit, received, total } = state else { return .None }
+    // The HTTP client may probe one byte beyond the limit before refusing the body.
+    if bytes > limit - received {
+        state = .Failed
+        return .None
+    }
+    let count = received + bytes
+    // Keep an exact match pending until EOF. An empty final read can confirm
+    // the length or retract an overestimate at the same byte count.
+    if done {
+        state = .Finished
+        if count == 0 || (bytes == 0 && total.is_none()) { return .None }
+        let confirmed: Option<u64> = if total == .Some(count) { total } else { .None }
+        return .Some(.Transfer { received: count, total: confirmed })
+    }
+    if bytes == 0 { return .None }
+    let hint: Option<u64> = if total is .Some(size) && count > size { .None } else { total }
+    state = .Receiving { limit: limit, received: count, total: hint }
+    .Some(.Transfer { received: count, total: if hint == .Some(count) { .None } else { hint } })
 }
 
 priv layer MeasureDownload: http.Client needs { http.Client, Progress } {
-    let count: std.sync.Mutex<TransferCount> = std.sync.Mutex.new(TransferCount {})
-    defer drop_count(move count)
+    let state: std.sync.Mutex<TransferState> = std.sync.Mutex.new<TransferState>(.Waiting)
+    defer drop_transfer(move state)
 
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        errdefer state.with { mut s => s = .Failed }
         let reply = http.Client.open(req)?
-        let limit: u64 = if reply.status == 200 { req.max_response_bytes } else { 0 }
-        let total = body_size(reply)
-        count.with { mut c => c = TransferCount { limit: limit, total: total } }
+        let next = TransferState.opened(reply, req.max_response_bytes)
+        state.with { mut s => s = next }
         reply
     }
 
     fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        errdefer state.with { mut s => s = .Failed }
         let chunk = http.Client.read_body(mut handle, max_bytes)?
         let n = chunk.data.len()
         let done = chunk.done
-        if n > 0 {
-            let event: Option<Event> = count.with { mut c =>
-                if n > c.limit - c.received { return .None }
-                c.received += n
-                if c.total is .Some(size) && (c.received > size || (done && c.received != size)) {
-                    c.total = .None
-                }
-                .Some(.Transfer { received: c.received, total: c.total })
-            }
-            if event is .Some(e) { Progress.report(e) }
-        }
+        let event = state.with { mut s => s.read(n, done) }
+        if event is .Some(e) { Progress.report(e) }
         chunk
     }
     ..

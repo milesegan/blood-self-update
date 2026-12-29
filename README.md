@@ -225,7 +225,7 @@ Use a separate observer per concurrent update to keep their counters distinct.
 |---|---|
 | `Checking`, then `Available { version }` or `NoUpdate { truncated }` | A check started and returned a plan or no selection. A truncated search may have missed a release. |
 | `Downloading { asset }` | Start a fresh counter for this file. |
-| `Transfer { received, total }` | Cumulative bytes read so far. `total` is `Option<u64>` and may be `.None`. |
+| `Transfer { received, total }` | Cumulative bytes read so far. An uncertain `total` is `.None`. A final empty read can confirm or retract the total at the same byte count. |
 | `Downloaded { bytes }` | The complete file passed the download size and nonempty checks. |
 | `Verifying` | The verifier may download a separate signature or checksum with its own counter. |
 | `Staging`, `Inspecting`, `Installing`, `Installed { version }` | Unpack, inspect, replace and report success after staging cleanup. |

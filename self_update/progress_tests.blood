@@ -203,6 +203,53 @@ test "unusable content lengths never become progress totals" {
     }
 }
 
+test "a split download never reports 100 percent early or a total over the limit" {
+    provide { RecordEvents, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+        http.ClientStubCtrl.set_chunk_size(1)
+        for length in ["1", "4"] {
+            http.ClientStubCtrl.clear_routes()
+            let headers = http.ClientHeaders.new()
+            headers.set("Content-Length", length)?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/app"), 200, move headers, [1, 2]))
+            assert download(asset("app"), 3)? == [1, 2]
+            let expected: Vec<Event> = [
+                .Downloading("app"), .Transfer { received: 1, total: .None },
+                .Transfer { received: 2, total: .None }, .Downloaded(2)
+            ]
+            assert Recorded.take() == expected
+        }
+    }
+}
+
+/// The HTTP client may signal EOF on a separate empty read.
+priv layer SeparateEnd: http.Client needs { http.Client } {
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let chunk = http.Client.read_body(mut handle, max_bytes)?
+        if !chunk.data.is_empty() { chunk.done = false }
+        chunk
+    }
+    ..
+}
+
+test "an empty final read confirms or retracts the advertised total" {
+    provide { RecordEvents, std.sys.Clock.Fixed, http.Client.Stub(.empty()), SeparateEnd, Fetch.Anonymous } {
+        for length in ["2", "3"] {
+            http.ClientStubCtrl.clear_routes()
+            let headers = http.ClientHeaders.new()
+            headers.set("Content-Length", length)?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/app"), 200, move headers, [1, 2]))
+            assert download(asset("app"), 3)? == [1, 2]
+            let expected: Vec<Event> = [
+                .Downloading("app"),
+                .Transfer { received: 2, total: if length == "2" { .None } else { .Some(3) } },
+                .Transfer { received: 2, total: if length == "2" { .Some(2) } else { .None } },
+                .Downloaded(2)
+            ]
+            assert Recorded.take() == expected
+        }
+    }
+}
+
 priv service Captured {
     fn text() -> str
 }
