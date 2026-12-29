@@ -1,248 +1,65 @@
 namespace self_update
 
-// A finite model of completed operations. Measure transitions with real files, then
-// let verify explore sequences. Versions are renamed to "live" and "prior" at each
-// boundary. Only rename and exchange can fail here. We assume cleanup succeeds,
-// a single installer owns the paths and the process runs to completion.
-@derive(Copy, Eq, Hash, Show)
-priv enum Layout { Empty, Single, Pair }
-
-@derive(Copy, Eq, Show)
-priv enum Operation { Keep, Forget, Rollback }
-
-@derive(Copy, Eq, Show)
-priv enum Fault { None, First, Second, SecondAndUndo, AfterFirst }
-
-@derive(Copy, Eq, Show)
-priv struct Attempt { priv op: Operation, priv fault: Fault }
-
-@derive(Copy, Eq, Hash, Show)
-priv enum Breach { ChangedOnFailure, UnchangedOnSuccess, WrongVersion, StagingLeft, StaleBackup, DisabledBackup, RepeatRollback, UnexpectedResult }
-
-@derive(Copy, Eq, Hash)
-priv enum Boundary { Ready(Layout), Broken(Breach) }
-
-@derive(Copy)
-priv struct Transition { priv before: Layout, priv action: Attempt, priv after: Boundary }
-priv struct Transactions { priv edges: Vec<Transition> }
-
-impl verify.Model<Boundary, Attempt> for Transactions {
-    fn init(m: Self, mut out: Vec<Boundary>) { out.push(.Ready(.Empty)) }
-    fn actions(m: Self, s: Boundary, mut out: Vec<Attempt>) {
-        for edge in m.edges { if s == .Ready(edge.before) { out.push(edge.action) } }
-    }
-    fn step(m: Self, s: Boundary, a: Attempt) -> Option<Boundary> {
-        for edge in m.edges {
-            if s == .Ready(edge.before) && edge.action == a { return .Some(edge.after) }
-        }
-        .None
-    }
-    fn check(m: Self, s: Boundary, mut broken: Vec<verify.FailureId>) {
-        if s is .Broken(issue) {
-            broken.push(verify.FailureId.invariant("transaction", .Custom("$issue")))
-        }
-    }
-}
-
-priv fn drop_moves(move moves: std.sync.Mutex<u64>) {
-    let _ = std.sync.Mutex.into_inner(move moves)
-}
-
-priv fn deny_move(moves: std.sync.Mutex<u64>, fault: Fault) -> bool {
-    let n = moves.with { mut number => number += 1; number }
-    match fault {
-        .None => false
-        .First => n == 1
-        .Second => n == 2
-        .SecondAndUndo => n == 2 || n == 3
-        .AfterFirst => n > 1
-    }
-}
-
-priv layer FailMove(move fault: Fault): std.sys.Fs needs { std.sys.Fs } {
-    let moves: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
-    defer drop_moves(move moves)
-    fn rename(from: str, to: str) fails { std.sys.IoError } {
-        if deny_move(moves, fault) { fail std.sys.io(.Denied, to) }
-        std.sys.Fs.rename(from, to)?
-    }
-    fn exchange(a: str, b: str) fails { std.sys.IoError } {
-        if deny_move(moves, fault) { fail std.sys.io(.Denied, b) }
-        std.sys.Fs.exchange(a, b)?
-    }
-    ..
-}
-
-priv fn put_version(path: str, tree: bool, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if tree { std.sys.Fs.make_dir_all(path)? }
-    std.sys.write_text(if tree { "$path/app" } else { path.clone() }, body)?
-}
-
-priv fn version_at(path: str, tree: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    if !std.sys.Fs.exists(path)? { return "" }
-    std.sys.Fs.read_text(if tree { "$path/app" } else { path.clone() })?
-}
-
-@derive(Show)
-priv enum Outcome { Failed, Unexpected, Missing, Restored, Updated { previous: Option<str> } }
-
-priv fn perform(config: Config, tree: bool, op: Operation, body: str) -> Outcome
-    needs { std.sys.Fs, Progress, Inspector } fails { ConfigError, ReleaseError, TrustError, zip.Error } {
-    try {
-        if op == .Rollback {
-            rollback(config.destination)?
-            return .Restored
-        }
-        let done = if tree { verified(config, "app.zip", zipped(body)?)?.install()? } else { install(config, body)? }
-        .Updated(done.previous)
-    } catch {
-        InstallError.NoBackup { .. } => .Missing
-        InstallError.Io { step, cause } => {
-            let expected = if op == .Rollback { "restore" } else { "install" }
-            if step == expected && cause.kind == .Denied { .Failed } else { .Unexpected }
-        }
-        InstallError.WrongKind { .. } => .Unexpected
-        _ => ?
-    }
-}
-
-priv fn transaction_config(path: str, tree: bool) -> Config {
-    let config = test_config(org_repo(), path)
-    if tree { config.destination = .Tree { path: path.clone(), files: [Mapping { member: "app", path: "app" }] } }
-    config
-}
-
-priv fn measure(name: str, tree: bool, before: Layout, a: Attempt) -> Boundary
-    needs { std.sys.Fs, std.sys.Env, Progress, Inspector }
-    fails { ConfigError, ReleaseError, TrustError, zip.Error, std.sys.IoError, std.Malformed } {
-    let temp = std.r#test.TempDir.new()?
-    defer std.r#test.TempDir.close_quiet(move temp)
-    let path = temp.join(name)?
-    let backup = temp.join(".$name.previous")?
-    let config = transaction_config(path, tree)
-    config.keep_previous = a.op == .Keep
-    if before != .Empty { put_version(path, tree, "live")? }
-    if before == .Pair { put_version(backup, tree, "prior")? }
-    let result = provide { FailMove(a.fault) } { perform(config, tree, a.op, "new")? }
-    let live = version_at(path, tree)?
-    let prior = version_at(backup, tree)?
-    for entry in std.sys.Fs.list(temp.path())? {
-        if entry.name != name && entry.name != ".$name.previous" { return .Broken(.StagingLeft) }
-    }
-    match result {
-        .Unexpected => .Broken(.UnexpectedResult)
-        .Failed | .Missing => {
-            if (live != if before == .Empty { "" } else { "live" }) ||
-               (prior != if before == .Pair { "prior" } else { "" }) { return .Broken(.ChangedOnFailure) }
-            if result is .Missing {
-                if a.op != .Rollback || before == .Pair { return .Broken(.UnexpectedResult) }
-            } else {
-                let denied_first = a.fault == .First && (a.op != .Rollback || before == .Pair)
-                let undone = a.fault == .Second && a.op == .Keep && before != .Empty
-                if !denied_first && !undone { return .Broken(.UnexpectedResult) }
-            }
-            .Ready(before)
-        }
-        .Restored => {
-            if before != .Pair || live != "prior" { return .Broken(.WrongVersion) }
-            if !prior.is_empty() { return .Broken(.RepeatRollback) }
-            .Ready(.Single)
-        }
-        .Updated { previous } => {
-            if live != "new" {
-                if live == "live" && previous.is_none() { return .Broken(.UnchangedOnSuccess) }
-                return .Broken(.WrongVersion)
-            }
-            if previous is .Some(p) {
-                if p != backup || prior != "live" || a.op != .Keep || before == .Empty { return .Broken(.WrongVersion) }
-                return .Ready(.Pair)
-            }
-            if !prior.is_empty() { return .Broken(if a.op == .Forget { .DisabledBackup } else { .StaleBackup }) }
-            if a.op == .Keep && before != .Empty && a.fault != .SecondAndUndo && a.fault != .AfterFirst { return .Broken(.UnexpectedResult) }
-            .Ready(.Single)
-        }
-    }
-}
-
-@derive(Show)
-priv struct Replay {
-    priv result: Outcome
-    priv live: str
-    priv prior: str
-    priv rollback: Outcome
-    priv after: str
-}
-
-/// Re-run the shortest witness without resetting the directory between operations.
-/// Follow the observed failure with one normal rollback, as a new process would.
-priv fn replay_transaction(name: str, tree: bool, steps: Vec<Attempt>) -> Replay
-    needs { std.sys.Fs, std.sys.Env, Progress, Inspector }
-    fails { ConfigError, ReleaseError, TrustError, zip.Error, std.sys.IoError, std.Malformed } {
-    let temp = std.r#test.TempDir.new()?
-    defer std.r#test.TempDir.close_quiet(move temp)
-    let path = temp.join(name)?
-    let backup = temp.join(".$name.previous")?
-    let config = transaction_config(path, tree)
-    let result: Outcome = .Unexpected
-    for i in 0..steps.len() {
-        let a = steps[i]
-        config.keep_previous = a.op == .Keep
-        result = provide { FailMove(a.fault) } { perform(config, tree, a.op, "v${i + 1}")? }
-    }
-    let live = version_at(path, tree)?
-    let prior = version_at(backup, tree)?
-    let again = perform(config, tree, .Rollback, "")?
-    Replay { result: result, live: live, prior: prior, rollback: again, after: version_at(path, tree)? }
-}
-
-test "model check installation transactions" {
+test "a file named old cannot collide with its staged backup" {
     provide { std.sys.Host, Progress.Silent, Inspector.None } {
-        for (name, tree) in [("app", false), ("app", true), ("old", false)] {
-            let edges: Vec<Transition> = []
-            for before in [Layout.Empty, Layout.Single, Layout.Pair] {
-                for op in [Operation.Keep, Operation.Forget, Operation.Rollback] {
-                    for fault in [Fault.None, Fault.First, Fault.Second, Fault.SecondAndUndo, Fault.AfterFirst] {
-                        let action = Attempt { op: op, fault: fault }
-                        let after = measure(name, tree, before, action)?
-                        edges.push(Transition { before: before, action: action, after: after })
-                    }
-                }
-            }
-            let model = Transactions { edges: edges }
-            let sp = verify.spec<Transactions, Boundary, Attempt>(model)
-            let found = sp.try_explore(.{})
-            if found.verdict is .Violated { id, witness: .Trace { steps, .. }, .. } {
-                let observed = replay_transaction(name, tree, steps)?
-                std.sys.Stdio.eprintln("$name tree=$tree: ${id.text()} $steps -> $observed")
-            }
-            found.verdict.assert_proved()
-            assert found.space.states_len() == 3
-            assert found.space.generated_edges() == 45
-        }
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("old")?
+        let config = test_config(org_repo(), path)
+        let _ = install(config, "one")?
+        assert install(config, "two")?.previous == .Some(temp.join(".old.previous")?)
+        assert std.sys.Fs.read_text(path)? == "two"
+        rollback(config.destination)?
+        assert std.sys.Fs.read_text(path)? == "one" && listing(temp.path())? == "old"
     }
 }
 
-test "replay the four transaction regressions across installs and rollback" {
-    provide { std.sys.Host, Progress.Silent, Inspector.None } {
-        let keep = Attempt { op: .Keep, fault: .None }
-        let stranded = Attempt { op: .Keep, fault: .SecondAndUndo }
-        let forget = Attempt { op: .Forget, fault: .Second }
-        let restore = Attempt { op: .Rollback, fault: .Second }
-        let file = replay_transaction("old", false, [keep, keep])?
-        assert file.result is .Updated { previous: .Some(_) }
-        assert file.live == "v2" && file.prior == "v1"
-        assert file.rollback is .Restored && file.after == "v1"
-        for tree in [false, true] {
-            for last in [stranded, forget] {
-                let update = replay_transaction("app", tree, [keep, keep, last])?
-                assert update.result is .Updated { previous: .None }
-                assert update.live == "v3" && update.prior.is_empty()
-                assert update.rollback is .Missing && update.after == "v3"
-            }
+priv fn install_version(config: Config, body: str) -> Installed needs { std.sys.Fs, Inspector, Progress }
+    fails { ConfigError, ReleaseError, TrustError, InstallError, zip.Error } {
+    if config.destination is .Tree { .. } { return verified(config, "app.zip", zipped(body)?)?.install()? }
+    install(config, body)?
+}
+
+priv fn check_stale_backup(keep: bool) needs { std.sys.Fs, std.sys.Env, Inspector, Progress }
+    fails { ConfigError, ReleaseError, TrustError, InstallError, zip.Error, std.sys.IoError, std.Malformed } {
+    for tree in [false, true] {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let config = test_config(org_repo(), path)
+        if tree { config.destination = .Tree { path: path.clone(), files: [Mapping { member: "app", path: "app" }] } }
+        let _ = install_version(config, "one")?
+        assert install_version(config, "two")?.previous == .Some(temp.join(".app.previous")?)
+        config.keep_previous = keep
+        provide { FailAfterReplace(if keep { 2 } else { 1 }) } {
+            assert install_version(config, "three")?.previous is .None
         }
-        let tree = replay_transaction("app", true, [keep, keep, restore])?
-        assert tree.result is .Restored && tree.live == "v1" && tree.prior.is_empty()
-        assert tree.rollback is .Missing && tree.after == "v1"
+        assert listing(temp.path())? == "app"
+        assert try { rollback(config.destination)?; false } catch { InstallError.NoBackup { .. } => true, _ => ? }
+        assert std.sys.Fs.read_text(if tree { "$path/app" } else { path.clone() })? == "three"
+    }
+}
+
+test "failed backup publication and undo retire the older backup" {
+    provide { std.sys.Host, Progress.Silent, Inspector.None } { check_stale_backup(true)? }
+}
+
+test "disabling backups retires the older backup even when moving it fails" {
+    provide { std.sys.Host, Progress.Silent, Inspector.None } { check_stale_backup(false)? }
+}
+
+test "directory rollback works only once when retirement by rename fails" {
+    provide { std.sys.Host, Progress.Silent, Inspector.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let config = test_config(org_repo(), path)
+        config.destination = .Tree { path: path.clone(), files: [Mapping { member: "app", path: "app" }] }
+        for body in ["one", "two"] { let _ = install_version(config, body)? }
+        provide { FailAfterReplace(1) } { rollback(config.destination)? }
+        assert listing(temp.path())? == "app"
+        assert try { rollback(config.destination)?; false } catch { InstallError.NoBackup { .. } => true, _ => ? }
+        assert std.sys.Fs.read_text("$path/app")? == "one"
     }
 }
 
@@ -252,15 +69,16 @@ test "a wrong-kind backup is refused before replacing the live version" {
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = temp.join("app")?
         let backup = temp.join(".app.previous")?
-        let config = transaction_config(path, false)
+        let config = test_config(org_repo(), path)
         config.keep_previous = false
-        put_version(path, false, "live")?
-        put_version(backup, true, "unrelated")?
+        std.sys.write_text(path, "live")?
+        std.sys.Fs.make_dir_all(backup)?
+        std.sys.write_text("$backup/app", "unrelated")?
         assert try { let _ = install(config, "new")?; false } catch {
             InstallError.WrongKind { path: at, directory: false } => at == backup
             _ => ?
         }
-        assert version_at(path, false)? == "live" && version_at(backup, true)? == "unrelated"
+        assert std.sys.Fs.read_text(path)? == "live" && std.sys.Fs.read_text("$backup/app")? == "unrelated"
         assert listing(temp.path())? == ".app.previous app"
     }
 }

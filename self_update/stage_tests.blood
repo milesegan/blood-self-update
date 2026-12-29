@@ -260,11 +260,27 @@ test "file failures say what went wrong and where" {
     }
 }
 
-/// The first move onto a path works, and everything after it fails.
-priv layer OneMove(move path: str): std.sys.Fs needs { std.sys.Fs } {
+priv fn check_denials(move moves: std.sync.Mutex<u64>, count: u64) {
+    // The first move succeeds. Every requested failure must actually be reached.
+    assert std.sync.Mutex.into_inner(move moves) > count
+}
+
+priv fn deny_after_replace(moves: std.sync.Mutex<u64>, count: u64) -> bool {
+    let n = moves.with { mut i => i += 1; i }
+    n > 1 && n - 1 <= count
+}
+
+/// Allow replacement, then deny the next one or two moves, including directory exchanges.
+priv layer FailAfterReplace(move count: u64): std.sys.Fs needs { std.sys.Fs } {
+    let moves: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    defer check_denials(move moves, count)
     fn rename(from: str, to: str) fails { std.sys.IoError } {
-        if to != path || from.ends_with("/old") { fail std.sys.io(.Denied, to) }
+        if deny_after_replace(moves, count) { fail std.sys.io(.Denied, to) }
         std.sys.Fs.rename(from, to)?
+    }
+    fn exchange(a: str, b: str) fails { std.sys.IoError } {
+        if deny_after_replace(moves, count) { fail std.sys.io(.Denied, b) }
+        std.sys.Fs.exchange(a, b)?
     }
     ..
 }
@@ -276,7 +292,7 @@ test "an update that can't be undone stands, without a backup" {
         let path = temp.join("app")?
         let config = test_config(org_repo(), path)
         let _ = install(config, "one")?
-        provide { OneMove(path.clone()) } { assert install(config, "two")?.previous is .None }
+        provide { FailAfterReplace(2) } { assert install(config, "two")?.previous is .None }
         assert std.sys.Fs.read_text(path)? == "two" && listing(temp.path())? == "app"
     }
 }
