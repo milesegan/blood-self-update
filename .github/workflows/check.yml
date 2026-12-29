@@ -20,16 +20,16 @@ jobs:
         include:
           - host: macos-arm64
             runner: macos-15
-            blood: 0.0.24
-            sha256: 092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7
+            blood: 0.0.26
+            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
           - host: linux-x86_64
             runner: ubuntu-24.04
-            blood: 0.0.24
-            sha256: e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
+            blood: 0.0.26
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
           - host: linux-arm64
             runner: ubuntu-24.04-arm
-            blood: 0.0.24
-            sha256: 668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9
+            blood: 0.0.26
+            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
