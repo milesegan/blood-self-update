@@ -2,6 +2,7 @@ Package {
     name: "self_update"
     version: "0.2.0"
     ffi: Ffi {}
+    test_deps: [Dep { name: "verify", source: .Blood }]
     deps: [
         Dep { name: "semver", source: .Blood }
         Dep { name: "xml", source: .Blood }

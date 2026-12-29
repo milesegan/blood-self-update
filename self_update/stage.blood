@@ -45,7 +45,10 @@ priv fn unpack(plan: Plan, data: Vec<u8>) -> Staged needs { std.sys.Fs }
     }
     let dir = make_stage(path)?
     errdefer remove_quiet(dir)
-    let root = std.path.join(dir, leaf(path))
+    // Keep the caller's basename out of the namespace used for transaction scratch files.
+    let candidate = std.path.join(dir, "candidate")
+    std.sys.Fs.create_dir_mode(candidate, 448)?
+    let root = std.path.join(candidate, leaf(path))
     match destination {
         .File { executable, .. } => write_new(root, payloads[0], file_mode(path, executable)?)?
         .Tree { files, .. } => {
@@ -79,8 +82,7 @@ priv fn mapped_files(asset: str, data: Vec<u8>, files: Vec<Mapping>, limit: std.
 /// Keeps the permissions of the file being replaced, adjusted for whether it can run.
 priv fn file_mode(path: str, executable: bool) -> u32 needs { std.sys.Fs } fails { InstallError, std.sys.IoError } {
     if !std.sys.Fs.exists(path)? { return if executable { 493 } else { 420 } }
-    expect_kind(path, false)?
-    let mode = std.sys.Fs.stat(path)?.mode.to_u32() & 511
+    let mode = checked_stat(path, false)?.mode.to_u32() & 511
     if executable { mode | 64 } else { mode & 438 }
 }
 
@@ -89,29 +91,18 @@ priv fn file_mode(path: str, executable: bool) -> u32 needs { std.sys.Fs } fails
 /// restored, the update stands and `previous` is `.None`. A running program keeps its open files.
 pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs, Inspector, Progress }
     fails { TrustError, InstallError } {
-    let done = replace_staged(move s)?
+    let prepared = prepare(move s)?
+    Progress.report(.Installing)
+    let done = try {
+        let replaced = replace(move prepared)?
+        finish(move replaced)?
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io { step: "install", cause: std.sys.IoError { kind: kind, path: path } }
+        e => fail e
+    }
     // Observers may restart the program as soon as they see Installed.
     Progress.report(.Installed(done.version.clone()))
     done
-}
-
-priv fn replace_staged(move s: Staged) -> Installed needs { std.sys.Fs, Inspector, Progress }
-    fails { TrustError, InstallError } {
-    let Staged { dir, root, destination, keep_previous, version, asset } = move s
-    defer remove_quiet(dir)
-    Progress.report(.Inspecting)
-    Inspector.inspect(root, destination) catch {
-        std.sys.IoError { kind, path } => fail .Io { step: "inspect", cause: std.sys.IoError { kind: kind, path: path } }
-        why => fail .Untrusted { asset: asset, why: why }
-    }
-    let path = destination.path()
-    let is_dir = !(destination is .File { .. })
-    Progress.report(.Installing)
-    let previous = try { swap(dir, root, path, is_dir, keep_previous)? } catch {
-        std.sys.IoError { kind, path: at } => fail .Io { step: "install", cause: std.sys.IoError { kind: kind, path: at } }
-        e => fail e
-    }
-    Installed { version: version, path: path, previous: previous }
 }
 
 /// Removes the staged version and leaves the installed one alone.
@@ -120,42 +111,99 @@ pub fn Staged.discard(move s: Staged) needs { std.sys.Fs } {
     remove_quiet(dir)
 }
 
-priv fn swap(dir: str, root: str, path: str, is_dir: bool, keep: bool) -> Option<str>
-    needs { std.sys.Fs } fails { InstallError, std.sys.IoError } {
-    if !std.sys.Fs.exists(path)? {
-        std.sys.Fs.rename(root, path)?
-        sync_parent(path)
-        return .None
+// Each phase owns the staging directory until it hands it to the next phase.
+// Only a successful inspection can produce a Prepared replacement.
+priv linear struct Prepared {
+    priv dir: str
+    priv root: str
+    priv path: str
+    priv version: str
+    priv is_dir: bool
+    priv keep: bool
+}
+
+priv fn prepare(move s: Staged) -> Prepared needs { std.sys.Fs, Inspector, Progress }
+    fails { TrustError, InstallError } {
+    let Staged { dir, root, destination, keep_previous, version, asset } = move s
+    errdefer remove_quiet(dir)
+    Progress.report(.Inspecting)
+    Inspector.inspect(root, destination) catch {
+        std.sys.IoError { kind, path } => fail .Io { step: "inspect", cause: std.sys.IoError { kind: kind, path: path } }
+        why => fail .Untrusted { asset: asset, why: why }
     }
-    expect_kind(path, is_dir)?
-    // Exchanging leaves the old directory at `root`. A file needs a second name first.
-    let old = if is_dir { root.clone() } else { std.path.join(dir, "old") }
-    if is_dir { std.sys.Fs.exchange(root, path)? } else {
-        if keep { second_name(path, old)? }
-        std.sys.Fs.rename(root, path)?
+    Prepared {
+        dir: dir, root: root, path: destination.path(), version: version
+        is_dir: !(destination is .File { .. }), keep: keep_previous
     }
+}
+
+priv enum BackupAction {
+    None
+    Retire
+    Publish { old: str, is_dir: bool, had_backup: bool }
+}
+
+// The live path has changed. The only remaining obligation is to settle rollback.
+priv linear struct Replaced {
+    priv dir: str
+    priv path: str
+    priv version: str
+    priv action: BackupAction
+}
+
+priv fn replace(move prepared: Prepared) -> Replaced needs { std.sys.Fs } fails { InstallError, std.sys.IoError } {
+    let Prepared { dir, root, path, version, is_dir, keep } = move prepared
+    errdefer remove_quiet(dir)
     let backup = backup_path(path)
-    if keep {
-        try { keep_as(old, backup, is_dir)? } catch {
-            std.sys.IoError { kind, path: at } => {
-                let undone = if is_dir { exchanged(old, path) } else { renamed(old, path) }
-                if undone { fail std.sys.IoError { kind: kind, path: at } }
-                // The new version is verified and in place, so this is an update without a backup.
-                return .None
+    let had_backup = std.sys.Fs.exists(backup)?
+    if had_backup { let _ = checked_stat(backup, is_dir)? }
+    let exists = std.sys.Fs.exists(path)?
+    if exists { let _ = checked_stat(path, is_dir)? }
+    let action: BackupAction = if exists && keep {
+        let old = if is_dir { root.clone() } else { std.path.join(dir, "old") }
+        if !is_dir { second_name(path, old)? }
+        .Publish { old: old, is_dir: is_dir, had_backup: had_backup }
+    } else if had_backup { .Retire } else { .None }
+    if exists && is_dir { std.sys.Fs.exchange(root, path)? } else { std.sys.Fs.rename(root, path)? }
+    Replaced { dir: dir, path: path, version: version, action: action }
+}
+
+priv fn finish(move replaced: Replaced) -> Installed needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Replaced { dir, path, version, action } = move replaced
+    defer remove_quiet(dir)
+    defer sync_parent(path)
+    let backup = backup_path(path)
+    let previous: Option<str> = match action {
+        .None => .None
+        .Retire => { retire(backup, dir); .None }
+        .Publish { old, is_dir, had_backup } => {
+            try {
+                keep_as(old, backup, is_dir && had_backup)?
+                .Some(backup)
+            } catch {
+                std.sys.IoError { kind, path: at } => {
+                    let undone = if is_dir { exchanged(old, path) } else { renamed(old, path) }
+                    if undone { fail std.sys.IoError { kind: kind, path: at } }
+                    // The new version stands. A fresh process must not restore an older generation.
+                    if had_backup { retire(backup, dir) }
+                    .None
+                }
             }
         }
-    } else if std.sys.Fs.exists(backup) ?? false {
-        // It would be two versions old. It is removed with the staging directory.
-        let _ = renamed(backup, std.path.join(dir, "older"))
     }
-    sync_parent(path)
-    if keep { .Some(backup) } else { .None }
+    Installed { version: version, path: path.clone(), previous: previous }
+}
+
+/// Prefer to unpublish in one move. If the filesystem refuses the move, unlink
+/// the spent backup in place. Only paths checked before replacement reach here.
+priv fn retire(backup: str, dir: str) needs { std.sys.Fs } {
+    if !renamed(backup, std.path.join(dir, "older")) { remove_quiet(backup) }
 }
 
 /// Makes `old` the backup in one step, so there is always one. A directory can't be renamed over
 /// another, so an older backup trades places with it and is removed with the staging directory.
-priv fn keep_as(old: str, backup: str, is_dir: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if is_dir && std.sys.Fs.exists(backup)? { std.sys.Fs.exchange(old, backup)? } else { std.sys.Fs.rename(old, backup)? }
+priv fn keep_as(old: str, backup: str, exchange: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if exchange { std.sys.Fs.exchange(old, backup)? } else { std.sys.Fs.rename(old, backup)? }
 }
 
 /// Gives the installed file a second name, so it survives being replaced. Copies it where hard
@@ -163,7 +211,7 @@ priv fn keep_as(old: str, backup: str, is_dir: bool) needs { std.sys.Fs } fails 
 priv fn second_name(path: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(name)) catch {
         std.sys.IoError { .. } => {
-            let _ = std.sys.Fs.copy_file_with(path, name, std.sys.CopyOptions {})?
+            let _ = std.sys.Fs.copy_file_with(path, name, std.sys.CopyOptions { overwrite: .FailIfExists })?
         }
     }
 }
@@ -181,16 +229,22 @@ pub fn rollback(destination: Destination) needs { std.sys.Fs } fails { ConfigErr
 priv fn restore(path: str, is_dir: bool) needs { std.sys.Fs } fails { InstallError, std.sys.IoError } {
     let backup = backup_path(path)
     if !std.sys.Fs.exists(backup)? { fail .NoBackup(path.clone()) }
-    expect_kind(backup, is_dir)?
-    if is_dir && std.sys.Fs.exists(path)? {
-        expect_kind(path, true)?
-        let dir = make_stage(path)?
-        defer remove_quiet(dir)
-        std.sys.Fs.exchange(backup, path)?
-        let _ = renamed(backup, std.path.join(dir, leaf(path)))
-    } else {
-        if std.sys.Fs.exists(path)? { expect_kind(path, false)? }
+    let prior = checked_stat(backup, is_dir)?
+    if !std.sys.Fs.exists(path)? {
         std.sys.Fs.rename(backup, path)?
+    } else {
+        let live = checked_stat(path, is_dir)?
+        if is_dir {
+            let dir = make_stage(path)?
+            defer remove_quiet(dir)
+            std.sys.Fs.exchange(backup, path)?
+            retire(backup, dir)
+        } else if prior.file_id().is_some() && prior.file_id() == live.file_id() {
+            // Renaming two names of the same file can succeed without consuming the backup.
+            std.sys.Fs.remove(backup)?
+        } else {
+            std.sys.Fs.rename(backup, path)?
+        }
     }
     sync_parent(path)
 }
@@ -236,11 +290,13 @@ priv fn make_stage(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
     fail std.sys.io(.Exists, path)
 }
 
-priv fn expect_kind(path: str, is_dir: bool) needs { std.sys.Fs } fails { InstallError, std.sys.IoError } {
-    let kind = std.sys.Fs.lstat(path)?.kind
+priv fn checked_stat(path: str, is_dir: bool) -> std.sys.Stat needs { std.sys.Fs } fails { InstallError, std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path)?
+    let kind = info.kind
     if (is_dir && kind != .Dir) || (!is_dir && kind != .File) {
         fail .WrongKind { path: path.clone(), directory: is_dir }
     }
+    info
 }
 
 /// Writes a new file with exactly `mode`. The umask of whoever runs the update must not decide who

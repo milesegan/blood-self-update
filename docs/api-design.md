@@ -239,18 +239,19 @@ to `TrustError.Untrusted` and an I/O failure to `InstallError.Io` with step `"in
 
 ## Installing and rolling back
 
-1. Stage beside the destination in a directory owned by this package, not `std.test.TempDir`.
+1. Stage beside the destination, with the candidate in a separate directory from scratch files.
 2. Write and sync the new files.
 3. Inspect the staged path before touching the destination or backup.
-4. For a file with backups enabled, hard-link the current one inside staging, then rename the new one into
-   place. For a directory, exchange the two, then move the old one to `.App.previous`. An
-   older backup is replaced in one step, so there is always one.
+4. For a file with backups enabled, hard-link or copy the current file into staging before
+   renaming the new file into place. For a directory, exchange the two. If keeping a backup,
+   publish the displaced version at `.App.previous` in one step.
 5. Sync the parent directory.
 
 The destination is never missing during this. A backup failure in step 4 triggers an attempt to undo the swap. If the undo
-fails too, the update stands and `previous` is `.None`, because the new version is verified and
-in place. Only one previous version is kept, and
-`keep_previous: false` keeps none.
+fails too, the verified update stands and `previous` is `.None`. This path and
+`keep_previous: false` both retire any older backup. Retirement moves the backup into
+staging for cleanup or removes it in place if the move fails. If the filesystem denies
+both operations, a stale or incomplete backup can remain.
 
 `rollback` works from the path instead of an `Installed` value, because the need for it usually
 shows up after a restart. It fails with `NoBackup` if there is nothing to restore.

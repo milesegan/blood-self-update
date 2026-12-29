@@ -306,3 +306,18 @@ test "a strict umask doesn't lock other users out" {
         for part in ["", "/a", "/a/b", "/a/b/app"] { assert mode("$tree$part")? == 493 }
     }
 }
+
+test "rollback consumes a backup hard-linked to the live file" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let backup = temp.join(".app.previous")?
+        let config = test_config(org_repo(), path)
+        std.sys.write_text(path, "live")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(backup))?
+        rollback(config.destination)?
+        assert std.sys.Fs.read_text(path)? == "live" && listing(temp.path())? == "app"
+        assert try { rollback(config.destination)?; false } catch { InstallError.NoBackup { .. } => true, _ => ? }
+    }
+}
