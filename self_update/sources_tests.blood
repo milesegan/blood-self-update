@@ -7,7 +7,7 @@ test "manifest schema and relative URL" {
 
 test "S3 continuation and URL encoding" {
     let p = parse_page(feed(.S3 { bucket_url: "https://bucket.example", key_prefix: "pub/" }), "<ListBucketResult><Contents><Key>pub/my app-v1.0.0-linux</Key></Contents><IsTruncated>true</IsTruncated><NextContinuationToken>x&amp;y</NextContinuationToken></ListBucketResult>")?
-    assert p.continuation == "x&y"
+    assert p.continuation == .Some("x&y")
     assert p.releases[0].assets[0].url == "https://bucket.example/pub/my%20app-v1.0.0-linux"
 }
 
@@ -73,4 +73,14 @@ test "tag prefix selects one project from a shared repository" {
     let source = feed(.Github { owner: "a", repo: "b", tag_prefix: "tool-" })
     let page = parse_page(source, r#"[{"tag_name":"tool-v1.2.0","assets":[]},{"tag_name":"v9.0.0","assets":[]}]"#)?
     assert page.releases.len() == 1 && page.releases[0].version == "1.2.0"
+}
+
+test "S3 rejects conflicting, duplicate or empty pagination fields" {
+    let source = feed(.S3 { bucket_url: "https://bucket.example" })
+    let token = "<NextContinuationToken>a</NextContinuationToken>"
+    let done = "<IsTruncated>false</IsTruncated>"
+    for fields in ["$done$token", "$done$done", "$token$token", "<IsTruncated/>",
+                   "<NextContinuationToken/>", "<NextContinuationToken></NextContinuationToken>"] {
+        assert (try parse_page(source, "<ListBucketResult>$fields</ListBucketResult>")) is .Err(.BadListing { .. })
+    }
 }

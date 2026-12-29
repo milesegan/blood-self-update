@@ -81,6 +81,7 @@ priv fn next_link(header: str) -> Option<str> {
 }
 
 priv fn page_url(source: Feed, current: str, link: str) -> str fails { ConfigError, ReleaseError } {
+    if link.is_empty() { fail .BadListing("empty next page address") }
     let configured = http.parse_url(source.url) catch { _ => fail .InvalidConfig { field: "source", reason: "not a valid address" } }
     let base = http.parse_url(current) catch { _ => fail .BadListing("unreadable page address") }
     let next = http.resolve_location(base, link) catch { _ => fail .BadListing("unreadable next page address") }
@@ -93,7 +94,7 @@ priv fn seconds(text: str) -> Option<u64> {
     try { .Some(std.num.parse_u64(text.trim())?) } catch { std.Malformed { .. } | std.Overflow {} => .None }
 }
 
-priv fn response(move reply: http.ClientResponse) -> Response fails { FetchError, ReleaseError } {
+priv fn response(move reply: http.ClientResponse) -> Response fails { FetchError } {
     let remaining = reply.header("x-ratelimit-remaining") ?? ""
     let retry = reply.header("retry-after") ?? ""
     if reply.status == 429 || (reply.status == 403 && (remaining.trim() == "0" || !retry.trim().is_empty())) {
@@ -103,7 +104,6 @@ priv fn response(move reply: http.ClientResponse) -> Response fails { FetchError
     let next: Option<str> = .None
     for link in reply.headers.get_all("link") {
         if next_link(link) is .Some(location) {
-            if location.is_empty() { fail .BadListing("empty next page address") }
             next = .Some(location)
             break
         }
@@ -207,37 +207,86 @@ priv fn download(asset: Asset, limit: std.NonZeroU64) -> Vec<u8> needs { Fetch, 
     bytes
 }
 
+// A forge may switch from numbered pages to links. Once it does, the absence
+// of another link ends the chain even if the final page is full.
+priv enum Cursor {
+    Manifest
+    Numbered { index: u64, size: u64 }
+    Linked(str)
+    Bucket(Option<str>)
+}
+
+priv fn Cursor.first(source: Feed) -> Cursor {
+    match source.backend {
+        .Manifest => .Manifest
+        .S3 => .Bucket(.None)
+        .Gitea => .Numbered { index: 0, size: 50 }
+        .Github | .Gitlab | .Gitee => .Numbered { index: 0, size: 100 }
+    }
+}
+
+priv fn Cursor.url(cursor: Cursor, source: Feed) -> str {
+    let sep = if source.url.contains("?") { "&" } else { "?" }
+    match cursor {
+        .Manifest => source.url.clone()
+        .Linked(url) => url.clone()
+        .Numbered { index, size } => {
+            let key = if source.backend == .Gitea { "limit" } else { "per_page" }
+            "${source.url}${sep}$key=$size&page=${index + 1}"
+        }
+        .Bucket(token) => {
+            let url = "${source.url}${sep}list-type=2&prefix=${encode(source.key_prefix)}"
+            if token is .Some(value) { url.push("&continuation-token=${encode(value)}") }
+            url
+        }
+    }
+}
+
+priv fn Cursor.next(cursor: Cursor, source: Feed, current: str, link: Option<str>, page: Page) -> Option<Cursor>
+    fails { ConfigError, ReleaseError } {
+    match cursor {
+        .Manifest => .None
+        .Bucket(_) => if page.continuation is .Some(token) { .Some(.Bucket(.Some(token.clone()))) } else { .None }
+        .Numbered { .. } | .Linked(_) => {
+            if link is .Some(location) { return .Some(.Linked(page_url(source, current, location)?)) }
+            if cursor is .Numbered { index, size } && page.count >= size {
+                return .Some(.Numbered { index: index + 1, size: size })
+            }
+            .None
+        }
+    }
+}
+
+// Keep fixed-size keys so large, server-supplied tokens do not accumulate in
+// memory. HTTP request identity excludes fragments and default ports.
+priv fn page_key(url: str) -> str {
+    let parsed: Option<http.Url> = try http.parse_url(url)
+    let digest = if parsed is .Some(address) { std.crypto.sha256(http.url_text(address)) } else { std.crypto.sha256(url) }
+    std.enc.hex_32(digest)
+}
+
 /// Releases in the order the source lists them, reading at most `pages` pages.
 pub fn list(from: Source, pages: std.NonZeroU64) -> Listing needs { Fetch } fails { ConfigError, FetchError, ReleaseError } {
     let source = feed(from)
     let result: Vec<Release> = []
     let groups: Map<str, u64> = Map.new()
-    let token = ""
-    let linked = ""
-    let bucket = source.backend == .S3
+    let seen: Set<str> = Set.new()
+    let cursor = Cursor.first(source)
+    let url = cursor.url(source)
+    let request_key = page_key(url)
+    let _ = seen.insert(request_key.clone())
     let limit: std.NonZeroU64 = 16_777_216
-    let page_size: u64 = if source.backend == .Gitea { 50 } else { 100 }
     for index in 0..pages {
-        let url = source.url.clone()
-        let sep = if url.contains("?") { "&" } else { "?" }
-        if bucket {
-            url.push(sep)
-            url.push("list-type=2&prefix=${encode(source.key_prefix)}")
-            if !token.is_empty() { url.push("&continuation-token=${encode(token)}") }
-        } else if !linked.is_empty() {
-            url = linked.clone()
-        } else if source.backend != .Manifest {
-            let key = if source.backend == .Gitea { "limit" } else { "per_page" }
-            url.push("${sep}$key=$page_size&page=${index + 1}")
-        }
         let reply = Fetch.get(url, .Listing, limit)?
-        let data = reply.data
-        if data.len() > limit { fail .TooLarge { what: "the release list", limit: limit } }
+        if reply.data.len() > limit { fail .TooLarge { what: "the release list", limit: limit } }
         let effective = source.clone()
-        if !bucket {
-            effective.url = if reply.final_url.is_empty() { url.clone() } else { reply.final_url.clone() }
+        if !reply.final_url.is_empty() && reply.final_url != url {
+            let final_key = page_key(reply.final_url)
+            if final_key != request_key && !seen.insert(final_key) { fail .BadListing("repeated release page") }
         }
-        let page = parse_page(effective, data)?
+        let bucket = cursor is .Bucket(_)
+        if !bucket { effective.url = if reply.final_url.is_empty() { url.clone() } else { reply.final_url.clone() } }
+        let page = parse_page(effective, reply.data)?
         for release in page.releases {
             if bucket {
                 let key = "${release.name}/${release.version}"
@@ -249,17 +298,16 @@ pub fn list(from: Source, pages: std.NonZeroU64) -> Listing needs { Fetch } fail
             }
             result.push(release.clone())
         }
-        token = page.continuation.clone()
-        if bucket {
-            if token.is_empty() { return Listing { releases: result } }
-        } else if source.backend == .Manifest {
-            return Listing { releases: result }
-        } else if reply.next is .Some(location) {
-            linked = page_url(source, effective.url, location)?
-        } else if !linked.is_empty() || page.count < page_size {
-            // The end of a chain of links, or a page that isn't full.
+        let .Some(next) = cursor.next(source, effective.url, reply.next, page)? else {
             return Listing { releases: result }
         }
+        // At the limit a full numbered page only suggests another page. Explicit
+        // links and tokens still need cycle checks before reporting truncation.
+        if index + 1 == pages && next is .Numbered { .. } { break }
+        cursor = next
+        url = cursor.url(source)
+        request_key = page_key(url)
+        if !seen.insert(request_key.clone()) { fail .BadListing("repeated release page") }
     }
     Listing { releases: result, truncated: true }
 }

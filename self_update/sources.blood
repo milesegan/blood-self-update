@@ -60,7 +60,7 @@ priv fn feed(source: Source) -> Feed {
 priv struct Page {
     priv releases: Vec<Release> = []
     priv count: u64 = 0
-    priv continuation: str = ""
+    priv continuation: Option<str> = .None
 }
 
 /// Resolves a relative asset address. One that can't be resolved is kept as it is and refused
@@ -173,7 +173,7 @@ priv fn bucket_page(source: Feed, data: [u8]) -> Page fails { ReleaseError } {
     let contents = false
     let field = ""
     let value = ""
-    let truncated = false
+    let truncated: Option<bool> = .None
     let root = false
     loop {
         let step = scanner.next() catch { _ => fail .BadListing("malformed bucket listing") }
@@ -194,11 +194,14 @@ priv fn bucket_page(source: Feed, data: [u8]) -> Page fails { ReleaseError } {
             let expected = stack.pop() catch { _ => fail .BadListing("malformed bucket listing") }
             if tag != expected { fail .BadListing("malformed bucket listing") }
             if field == "Key" { bucket_asset(source, value, mut page) }
-            if field == "NextContinuationToken" { page.continuation = value.clone() }
+            if field == "NextContinuationToken" {
+                if page.continuation.is_some() || value.is_empty() { fail .BadListing("invalid bucket continuation") }
+                page.continuation = .Some(value.clone())
+            }
             if field == "IsTruncated" {
                 let flag = value.trim()
-                if flag != "true" && flag != "false" { fail .BadListing("malformed bucket listing") }
-                truncated = flag == "true"
+                if truncated.is_some() || (flag != "true" && flag != "false") { fail .BadListing("malformed bucket listing") }
+                truncated = .Some(flag == "true")
             }
             field = ""
             value = ""
@@ -211,7 +214,12 @@ priv fn bucket_page(source: Feed, data: [u8]) -> Page fails { ReleaseError } {
             if root || local != "ListBucketResult" { fail .BadListing("malformed bucket listing") }
             root = true
         }
-        if t.kind == .EmptyTag { continue }
+        if t.kind == .EmptyTag {
+            if stack.len() == 1 && (local == "IsTruncated" || local == "NextContinuationToken") {
+                fail .BadListing("empty bucket pagination field")
+            }
+            continue
+        }
         if stack.len() == 1 {
             contents = local == "Contents"
             if local == "IsTruncated" || local == "NextContinuationToken" { field = local.clone() }
@@ -220,6 +228,8 @@ priv fn bucket_page(source: Feed, data: [u8]) -> Page fails { ReleaseError } {
         }
         stack.push(tag)
     }
-    if !root || !stack.is_empty() || (truncated && page.continuation.is_empty()) { fail .BadListing("incomplete bucket listing") }
+    if !root || !stack.is_empty() { fail .BadListing("incomplete bucket listing") }
+    // Some compatible servers send only the token. An explicit flag must agree with it.
+    if truncated is .Some(more) && more != page.continuation.is_some() { fail .BadListing("inconsistent bucket pagination") }
     page
 }

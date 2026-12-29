@@ -158,8 +158,10 @@ Servers and buckets omit the trailing slash. Forges accept a `tag_prefix` for mo
 - Prereleases are ignored unless you set `prereleases: true`.
 - `check` also reports newer releases that it passed over in `skipped`, with the reason. A release
   with no file for this platform is skipped, and the next one is tried.
-- At most `limits.pages` pages are read. `truncated` is true if there were more. S3 lists keys
-  alphabetically, so a truncated bucket may be missing its newest release.
+- At most `limits.pages` pages are read. `truncated` means the limit was reached and more
+  releases may exist. S3 lists keys alphabetically, so a truncated bucket may be missing its
+  newest release. Repeated page URLs, repeated S3 tokens and conflicting S3 pagination
+  fields fail with `ReleaseError.BadListing`.
 - `choose(config, listing)` does the same without I/O, for a `Listing` you build yourself.
 
 Name the asset when you can: `asset: .Named("demo-{{ version }}-{{ target }}.tar.gz")`. Patterns

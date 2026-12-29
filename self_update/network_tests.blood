@@ -265,3 +265,87 @@ test "redirected listing uses final path but pins configured origin" {
 test "private address refusals omit the resolved address" {
     assert network_reason(.PrivateAddress { host: "example.org", addr: "127.0.0.1" }) == "private address refused"
 }
+
+priv fn repeated_page(source: Source, pages: std.NonZeroU64) -> bool needs { Fetch }
+    fails { ConfigError, FetchError, ReleaseError } {
+    try { let _ = list(source, pages)?; false } catch {
+        ReleaseError.BadListing("repeated release page") => true
+        _ => ?
+    }
+}
+
+test "a fragment-only next link repeats the current page even at the page limit" {
+    provide { Progress.Silent, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+        first_page("<#top>; rel=next")?
+        assert repeated_page(.Github { owner: "a", repo: "b" }, 1)?
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a link cycle stops before fetching the first page again" {
+    provide { Progress.Silent, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+        first_page("</second>; rel=next")?
+        let headers = http.ClientHeaders.new()
+        headers.set("Link", "</repos/a/b/releases?per_page=100&page=1>; rel=next")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/second"), 200, move headers, std.bytes.of_str("[]")))
+        assert repeated_page(.Github { owner: "a", repo: "b" }, 8)?
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "two links redirecting to the same listing cannot duplicate releases" {
+    provide { Progress.Silent, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+        redirect("/repos/a/b/releases", "/landing")?
+        redirect("/second", "/landing")?
+        let headers = http.ClientHeaders.new()
+        headers.set("Link", "</second>; rel=next")?
+        let data = std.bytes.of_str(r#"[{"tag_name":"v1.0.0","assets":[]}]"#)
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact("/landing"), 200, move headers, data))
+        assert repeated_page(.Github { owner: "a", repo: "b" }, 8)?
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "S3 refuses a repeated continuation token before requesting it twice" {
+    provide { Progress.Silent, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+        let data = "<ListBucketResult><NextContinuationToken>a&amp;b</NextContinuationToken></ListBucketResult>"
+        http.ClientStubCtrl.on(.Get, .Target("/?list-type=2&prefix="), 200, data)
+        http.ClientStubCtrl.on(.Get, .Target("/?list-type=2&prefix=&continuation-token=a%26b"), 200, data)
+        assert repeated_page(.S3 { bucket_url: "https://bucket.example" }, 8)?
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "only forge pagination validates next links" {
+    provide { Progress.Silent, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+        for (path, body) in [("/manifest", r#"{"schema":1}"#), ("/bucket", "<ListBucketResult/>")] {
+            let headers = http.ClientHeaders.new()
+            headers.set("Link", "<>; rel=next")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact(path.clone()), 200, move headers, std.bytes.of_str(body)))
+        }
+        assert !list(.Manifest("https://host/manifest"), 1)?.truncated
+        assert !list(.S3 { bucket_url: "https://host/bucket" }, 1)?.truncated
+        first_page("<>; rel=next")?
+        assert try { let _ = list(.Github { owner: "a", repo: "b" }, 1)?; false } catch {
+            ReleaseError.BadListing { .. } => true
+            _ => ?
+        }
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "full numbered pages advance past drafts but a full linked page can be final" {
+    provide { Progress.Silent, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+        let source: Source = .Github { owner: "a", repo: "b" }
+        let drafts = std.text.join([r#"{"draft":true}"# for _ in 0..100], ",")
+        let full = "[$drafts]"
+        http.ClientStubCtrl.on(.Get, .Target("/repos/a/b/releases?per_page=100&page=1"), 200, full)
+        assert list(source, 1)?.truncated
+        let headers = http.ClientHeaders.new()
+        headers.set("Link", "</last>; rel=next")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Target("/repos/a/b/releases?per_page=100&page=2"), 200, move headers, std.bytes.of_str("[]")))
+        http.ClientStubCtrl.on_get("/last", 200, full)
+        assert !list(source, 3)?.truncated
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
