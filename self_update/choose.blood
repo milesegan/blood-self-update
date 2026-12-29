@@ -37,7 +37,7 @@ priv struct Candidate {
     priv index: u64
 }
 
-priv fn parse_config_version(text: str, field: str) -> semver.Version fails { Error } {
+priv fn parse_config_version(text: str, field: str) -> semver.Version fails { ConfigError } {
     semver.Version.parse(text) catch {
         _ => fail .InvalidConfig { field: field.clone(), reason: "not a semantic version" }
     }
@@ -48,7 +48,7 @@ priv fn is_compatible(current: semver.Version, next: semver.Version) -> bool {
     next > current && next.major == current.major && (current.major > 0 || next.minor == current.minor)
 }
 
-priv fn plan_for(config: Config, release: Release, asset: Asset) -> Plan fails { Error } {
+priv fn plan_for(config: Config, release: Release, asset: Asset) -> Plan fails { ConfigError, ReleaseError } {
     let values = variables(config, release)
     let member = match config.destination {
         .File { member, .. } => member_path(member, values)?
@@ -59,8 +59,9 @@ priv fn plan_for(config: Config, release: Release, asset: Asset) -> Plan fails {
 }
 
 /// Decides what to update to. Does no I/O.
-pub fn choose(config: Config, listing: Listing) -> Check fails { Error } {
+pub fn choose(config: Config, listing: Listing) -> Check fails { ConfigError, ReleaseError } {
     check_destination(config.destination)?
+    if config.destination is .Tree { files, .. } { check_mappings(files)? }
     let current = parse_config_version(config.current_version, "current_version")?
     if config.upgrade is .Exact(wanted) { return choose_exact(config, listing, current, wanted)? }
     let newer: Vec<Candidate> = []
@@ -88,7 +89,8 @@ pub fn choose(config: Config, listing: Listing) -> Check fails { Error } {
     result
 }
 
-priv fn choose_exact(config: Config, listing: Listing, current: semver.Version, wanted: str) -> Check fails { Error } {
+priv fn choose_exact(config: Config, listing: Listing, current: semver.Version, wanted: str) -> Check
+    fails { ConfigError, ReleaseError } {
     let name = if wanted.starts_with("v") { wanted[1..wanted.len()].clone() } else { wanted.clone() }
     if parse_config_version(name, "upgrade")? == current { return Check { update: .None, truncated: listing.truncated } }
     for r in listing.releases {
@@ -106,6 +108,6 @@ priv fn offers(config: Config, release: Release) -> bool {
 }
 
 /// Looks for an update without downloading it.
-pub fn check(config: Config) -> Check needs { Fetch } fails { Error } {
+pub fn check(config: Config) -> Check needs { Fetch } fails { ConfigError, FetchError, ReleaseError } {
     choose(config, list(config.source, config.limits.pages)?)?
 }

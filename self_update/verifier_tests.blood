@@ -2,7 +2,7 @@ namespace self_update
 
 /// Answers each address with the text after it.
 priv layer Files(move files: Vec<(str, Vec<u8>)>): Fetch {
-    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error } {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { FetchError } {
         for item in files { if item.0 == url { return Response { data: item.1.clone() } } }
         fail offline()
     }
@@ -15,9 +15,9 @@ priv fn signed_release() -> Release {
 
 priv const HELLO: str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
 
-priv fn refused(data: str) -> Option<Distrust> needs { Verifier } fails { Error } {
+priv fn refused(data: str) -> Option<Distrust> needs { Verifier } fails { ConfigError, FetchError, ReleaseError } {
     try { Verifier.verify(signed_release(), asset("app"), data)?; .None } catch {
-        Error.Untrusted { why, .. } => .Some(why)
+        TrustError.Untrusted { why, .. } => .Some(why)
         e => fail e
     }
 }
@@ -32,7 +32,10 @@ test "listed and pinned digests" {
         assert refused("hello")? is .Some(.Missing)
         let listed = Asset { digest: .Some("sha256:$HELLO"), ..asset("app") }
         Verifier.verify(signed_release(), listed, "hello")?
-        assert (try Verifier.verify(signed_release(), listed, "other")) is .Err(.Untrusted { why: .Mismatch, .. })
+        assert try { Verifier.verify(signed_release(), listed, "other")?; false } catch {
+            TrustError.Untrusted { why: .Mismatch, .. } => true
+            _ => ?
+        }
     }
     provide { Verifier.Unverified } { assert refused("anything")? is .None }
 }
@@ -42,11 +45,48 @@ test "checksum file by pattern" {
         provide { Verifier.SumsFile("{{ asset }}-{{ version }}.sums") } {
             assert refused("hello")? is .None
             assert refused("other")? is .Some(.Mismatch)
-            assert (try Verifier.verify(signed_release(), asset("tool"), "hello")) is .Err(.Untrusted { why: .Missing, .. })
+            assert try { Verifier.verify(signed_release(), asset("tool"), "hello")?; false } catch {
+                TrustError.Untrusted { why: .Missing, .. } => true
+                _ => ?
+            }
         }
         provide { Verifier.SumsFile("SHA256SUMS") } { assert refused("hello")? is .Some(.Missing) }
-        provide { Verifier.SumsFile("{{ asset }}") } { assert (try refused("hello")) is .Err(.InvalidConfig { .. }) }
-        provide { Verifier.SumsFile("{{ name }}.sums") } { assert (try refused("hello")) is .Err(.InvalidConfig { .. }) }
+        provide { Verifier.SumsFile("{{ asset }}") } {
+            assert try { let _ = refused("hello")?; false } catch { ConfigError.InvalidConfig { .. } => true, _ => ? }
+        }
+        provide { Verifier.SumsFile("{{ name }}.sums") } {
+            assert try { let _ = refused("hello")?; false } catch { ConfigError.InvalidConfig { .. } => true, _ => ? }
+        }
+    }
+}
+
+test "companion metadata, transport and trust failures stay distinct" {
+    provide { Files([]), Verifier.SumsFile("app-1.2.0.sums") } {
+        let release = signed_release()
+        assert try { Verifier.verify(release, asset("app"), "hello")?; false } catch {
+            FetchError.Network { .. } => true
+            _ => ?
+        }
+        release.assets[2].url = "http://host/sums"
+        assert try { Verifier.verify(release, asset("app"), "hello")?; false } catch {
+            ReleaseError.BadListing { .. } => true
+            _ => ?
+        }
+        release.assets = [asset("app")]
+        assert try { Verifier.verify(release, asset("app"), "hello")?; false } catch {
+            TrustError.Untrusted { why: .Missing, .. } => true
+            _ => ?
+        }
+    }
+}
+
+test "unsafe companion names never reach the fetch layer" {
+    provide { Files([]), Verifier.SumsFile("../sums") } {
+        let release = Release { version: "1.2.0", assets: [asset("app"), asset("../sums")] }
+        assert try { Verifier.verify(release, asset("app"), "hello")?; false } catch {
+            ReleaseError.UnsafeName { .. } => true
+            _ => ?
+        }
     }
 }
 
@@ -70,7 +110,7 @@ test "detached Ed25519 signature" {
 
 /// A caller's own rule on top of another verifier.
 priv layer AtLeast(move size: u64): Verifier needs { Verifier } {
-    fn verify(release: Release, asset: Asset, data: [u8]) fails { Error } {
+    fn verify(release: Release, asset: Asset, data: [u8]) fails { ConfigError, FetchError, ReleaseError, TrustError } {
         Verifier.verify(release, asset, data)?
         if data.len < size { fail .Untrusted { asset: asset.name.clone(), why: .Rejected("too small") } }
     }

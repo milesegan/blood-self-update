@@ -71,7 +71,7 @@ priv fn resolved(base: str, url: str) -> str fails { http.BadUrl, http.FetchErro
     http.url_text(http.resolve_location(http.parse_url(base)?, url)?)
 }
 
-priv fn json_page(source: Feed, data: [u8]) -> Page fails { std.json.Bad, Error } {
+priv fn json_page(source: Feed, data: [u8]) -> Page fails { std.json.Bad, ReleaseError } {
     let root = std.json.Cursor.new(data)
     root.skip_value()?
     if !root.at_end() { fail .BadListing("text after the JSON value") }
@@ -133,7 +133,7 @@ priv fn json_page(source: Feed, data: [u8]) -> Page fails { std.json.Bad, Error 
     page
 }
 
-priv fn parse_page(source: Feed, data: [u8]) -> Page fails { Error } {
+priv fn parse_page(source: Feed, data: [u8]) -> Page fails { ReleaseError } {
     if source.backend == .S3 { return bucket_page(source, data)? }
     json_page(source, data) catch {
         std.json.Bad { at, expected, .. } => fail .BadListing("expected $expected at byte $at")
@@ -164,7 +164,7 @@ priv fn bucket_asset(source: Feed, key: str, mut page: Page) {
     }
 }
 
-priv fn bucket_page(source: Feed, data: [u8]) -> Page fails { Error } {
+priv fn bucket_page(source: Feed, data: [u8]) -> Page fails { ReleaseError } {
     let scanner = xml.Scanner.new()
     scanner.push(data)
     scanner.finish()

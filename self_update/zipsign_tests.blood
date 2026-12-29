@@ -75,26 +75,50 @@ test "zipsign archive verifies only with its own name, key and bytes" {
     let other = std.crypto.ed25519_public([7; 32])
     verify_zipsign_tar(data, SIGNED_NAME, [key])?
     verify_zipsign_tar(data, SIGNED_NAME, [other, key])?
-    assert (try verify_zipsign_tar(data, "demo-1.0.1.tar.gz", [key])) is .Err(.Untrusted { why: .Mismatch, .. })
-    assert (try verify_zipsign_tar(data, SIGNED_NAME, [other])) is .Err(.Untrusted { why: .Mismatch, .. })
-    assert (try verify_zipsign_tar(data, SIGNED_NAME, [])) is .Err(.InvalidConfig { .. })
+    assert try { verify_zipsign_tar(data, "demo-1.0.1.tar.gz", [key])?; false } catch {
+        TrustError.Untrusted { why: .Mismatch, .. } => true
+        _ => ?
+    }
+    assert try { verify_zipsign_tar(data, SIGNED_NAME, [other])?; false } catch {
+        TrustError.Untrusted { why: .Mismatch, .. } => true
+        _ => ?
+    }
+    assert try { verify_zipsign_tar(data, SIGNED_NAME, [])?; false } catch {
+        ConfigError.InvalidConfig { .. } => true
+        _ => ?
+    }
     let changed = data.clone()
     changed[40] = changed[40] ^ 1
-    assert (try verify_zipsign_tar(changed, SIGNED_NAME, [key])) is .Err(.Untrusted { why: .Mismatch, .. })
+    assert try { verify_zipsign_tar(changed, SIGNED_NAME, [key])?; false } catch {
+        TrustError.Untrusted { why: .Mismatch, .. } => true
+        _ => ?
+    }
 }
 
 test "damaged or absent signature blocks are missing signatures" {
     let key = verifying_key(SIGNED_KEY)?
     let data = signed_archive()
-    assert (try verify_zipsign_tar([], SIGNED_NAME, [key])) is .Err(.Untrusted { why: .Missing, .. })
-    assert (try verify_zipsign_tar(data[0..data.len() - 1], SIGNED_NAME, [key])) is .Err(.Untrusted { why: .Missing, .. })
-    assert (try verify_zipsign_tar(std.compress.gzip.compress("plain"), SIGNED_NAME, [key])) is .Err(.Untrusted { why: .Missing, .. })
+    assert try { verify_zipsign_tar([], SIGNED_NAME, [key])?; false } catch {
+        TrustError.Untrusted { why: .Missing, .. } => true
+        _ => ?
+    }
+    assert try { verify_zipsign_tar(data[0..data.len() - 1], SIGNED_NAME, [key])?; false } catch {
+        TrustError.Untrusted { why: .Missing, .. } => true
+        _ => ?
+    }
+    assert try { verify_zipsign_tar(std.compress.gzip.compress("plain"), SIGNED_NAME, [key])?; false } catch {
+        TrustError.Untrusted { why: .Missing, .. } => true
+        _ => ?
+    }
     // Every byte of the offset, including values that point outside the file.
     for i in 0..16 {
         for b in std.bytes.of_str("f9z") {
             let bad = data.clone()
             bad[bad.len() - 30 + i] = b
-            assert (try verify_zipsign_tar(bad, SIGNED_NAME, [key])) is .Err(.Untrusted { why: .Missing, .. })
+            assert try { verify_zipsign_tar(bad, SIGNED_NAME, [key])?; false } catch {
+                TrustError.Untrusted { why: .Missing, .. } => true
+                _ => ?
+            }
         }
     }
     assert (try verifying_key("c2hvcnQ=")) is .Err(.InvalidConfig { .. })
@@ -102,7 +126,7 @@ test "damaged or absent signature blocks are missing signatures" {
 
 // A hijacked release feed: the version is new, the archive is an old one with a valid signature.
 priv layer Replayed: Fetch {
-    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error } {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response {
         if accept == .Binary { return Response { data: signed_archive() } }
         Response { data: std.bytes.of_str(r#"[{"tag_name":"v9.9.9","assets":[{"name":"demo-1.0.0.tar.gz","url":"https://example.org/demo"}]}]"#) }
     }
@@ -115,7 +139,10 @@ test "an old signed archive can't pass as a newer release" {
         let config = test_config(org_repo(), temp.join("demo")?)
         config.upgrade = .Major
         config.asset = .Named(SIGNED_NAME)
-        assert (try update(config)) is .Err(.Untrusted { why: .Rejected { .. }, .. })
+        assert try { let _ = update(config)?; false } catch {
+            TrustError.Untrusted { why: .Rejected { .. }, .. } => true
+            _ => ?
+        }
         assert !std.sys.Fs.exists(config.destination.path())?
         // The same archive under the release it was signed for.
         Verifier.verify(Release { version: "1.0.0" }, asset(SIGNED_NAME), signed_archive())?

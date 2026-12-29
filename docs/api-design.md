@@ -41,8 +41,8 @@ provide {
 3. **Only verified bytes can be installed.** `Verified` has private fields, so only
    `Plan.download` can make one. `install` consumes it.
 4. **Nothing is passed over silently.** `check` reports newer releases it did not choose.
-5. **One error type.** Everything in the update path fails with `self_update.Error`, so
-   `catch { e => "$e" }` always works there. `restart` and `CheckInterval` keep their own.
+5. **Typed failures.** Each step declares the classes of failure callers need to handle.
+   `restart` and `CheckInterval` keep their own.
 6. **Numbers are refined, strings are not.** Limits are `std.NonZeroU64`, so a zero literal is a
    compile error and the runtime checks are gone. In Blood 0.0.23 a refined `str` can't be proved
    from a literal and has no `.check`, only a constructor that traps. Paths, names and addresses
@@ -51,22 +51,22 @@ provide {
 ## Pipeline
 
 ```blood
-pub fn list(source: Source, pages: std.NonZeroU64) -> Listing needs { Fetch } fails { Error }
-pub fn choose(config: Config, listing: Listing) -> Check fails { Error }
-pub fn check(config: Config) -> Check needs { Fetch } fails { Error }
+pub fn list(source: Source, pages: std.NonZeroU64) -> Listing needs { Fetch } fails { ConfigError, FetchError, ReleaseError }
+pub fn choose(config: Config, listing: Listing) -> Check fails { ConfigError, ReleaseError }
+pub fn check(config: Config) -> Check needs { Fetch } fails { ConfigError, FetchError, ReleaseError }
 
-pub fn Plan.download(move plan: Plan) -> Verified needs { Fetch, Verifier } fails { Error }
-pub fn Verified.install(move v: Verified) -> Installed needs { std.sys.Fs } fails { Error }
+pub fn Plan.download(move plan: Plan) -> Verified needs { Fetch, Verifier } fails { ConfigError, FetchError, ReleaseError, TrustError }
+pub fn Verified.install(move v: Verified) -> Installed needs { std.sys.Fs } fails { ReleaseError, InstallError }
 
 // `install` in two halves, to inspect the new version first.
-pub fn Verified.stage(move v: Verified) -> Staged needs { std.sys.Fs } fails { Error }
+pub fn Verified.stage(move v: Verified) -> Staged needs { std.sys.Fs } fails { ReleaseError, InstallError }
 pub fn Staged.path(s: Staged) -> str
-pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs } fails { Error }
+pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs } fails { InstallError }
 pub fn Staged.discard(move s: Staged) needs { std.sys.Fs }
 
-pub fn update(config: Config) -> Option<Installed> needs { Fetch, Verifier, std.sys.Fs } fails { Error }
+pub fn update(config: Config) -> Option<Installed> needs { Fetch, Verifier, std.sys.Fs } fails { ConfigError, FetchError, ReleaseError, TrustError, InstallError }
 pub fn can_replace(destination: Destination) -> bool needs { std.sys.Fs }
-pub fn rollback(destination: Destination) needs { std.sys.Fs } fails { Error }
+pub fn rollback(destination: Destination) needs { std.sys.Fs } fails { ConfigError, InstallError }
 
 pub struct Check { pub update: Option<Plan>, pub skipped: Vec<Skipped>, pub truncated: bool }
 pub struct Skipped { pub version: str, pub why: Skip }
@@ -162,7 +162,7 @@ There is no fallback that ignores the platform.
 
 ```blood
 pub service Verifier {
-    fn verify(release: Release, asset: Asset, data: [u8]) fails { Error }
+    fn verify(release: Release, asset: Asset, data: [u8]) fails { ConfigError, FetchError, ReleaseError, TrustError }
 }
 ```
 
@@ -190,7 +190,7 @@ Blood's cryptography is still unaudited, so the README warning stays.
 
 ```blood
 pub service Fetch {
-    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error }
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { ConfigError, FetchError, ReleaseError }
 }
 pub enum Accept { Listing, Binary }
 pub struct Response { pub data: Vec<u8>, pub final_url: str = "", pub next: Option<str> = .None }
@@ -225,27 +225,45 @@ Symlinked destinations are still refused. Callers who want to follow one can pas
 ## Errors
 
 ```blood
-pub enum Error {
+pub enum ConfigError {
     InvalidConfig { field: str, reason: str }
+}
+
+pub enum FetchError {
     Network { host: str, reason: str }
+    /// `retry_after` is in seconds, when the server says.
     RateLimited { retry_after: Option<u64> }
     HttpStatus { host: str, status: u64 }
+}
+
+pub enum ReleaseError {
     BadListing { reason: str }
     ReleaseMissing { version: str }
     AssetMissing { version: str }
+    /// Several files fit the platform equally well. Set `Config.asset` to name one.
     AssetAmbiguous { version: str, names: Vec<str> }
-    Untrusted { asset: str, why: Distrust }
     TooLarge { what: str, limit: u64 }
     BadArchive { asset: str, reason: str }
     MemberMissing { asset: str, member: str }
+    /// The name is left out of the text because it may hold control characters.
     UnsafeName { name: str }
+}
+
+pub enum TrustError {
+    Untrusted { asset: str, why: Distrust }
+}
+
+pub enum InstallError {
     Io { step: str, cause: std.sys.IoError }
+    /// `rollback` found no previous version.
     NoBackup { path: str }
+    /// The existing path is a link or has the wrong type. `directory` is the expected kind.
+    WrongKind { path: str, directory: bool }
 }
 pub enum Distrust { Missing, Mismatch, Unsupported, Rejected { reason: str } }
 ```
 
-`Error` has a hand-written `Show` that gives one readable line. It names hosts but never prints
+Each error type has a hand-written `Show` that gives one readable line. It names hosts but never prints
 full URLs, which can contain tokens. `AssetMissing` is used when an `Exact` release has no
 matching asset.
 
@@ -262,7 +280,7 @@ matching asset.
 | `stage_bundle(..)`, `StagedBundle` | `Destination.Bundle`, then `Verified.stage` and `Staged` |
 | `can_replace(path)` | `can_replace(destination)` |
 | `verifying_keys` | `Verifier.Zipsign` |
-| `Error.SignatureMissing`, `Error.VerificationFailed` | `Error.Untrusted`, with a `Distrust` |
+| `Error.SignatureMissing`, `Error.VerificationFailed` | `TrustError.Untrusted`, with a `Distrust` |
 | `require_digest`, `checksum`, `sums_asset`, `verify`, `verify_archive` | A `Verifier` layer |
 | `no_confirm`, `show_output`, `Error.Declined` | Removed. The caller prompts between `check` and `download` |
 | `Http`, `Native("")` | `Fetch`, `Fetch.Anonymous` |

@@ -18,7 +18,7 @@ pub struct Response {
 
 /// How the updater reaches a server. Write your own layer for a proxy or a different trust policy.
 pub service Fetch {
-    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error }
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { ConfigError, FetchError, ReleaseError }
 }
 
 /// `https://host[:port]` of a URL, or `.None` for anything that is not a plain HTTPS address.
@@ -80,7 +80,7 @@ priv fn next_link(header: str) -> Option<str> {
     .None
 }
 
-priv fn page_url(source: Feed, current: str, link: str) -> str fails { Error } {
+priv fn page_url(source: Feed, current: str, link: str) -> str fails { ConfigError, ReleaseError } {
     let configured = http.parse_url(source.url) catch { _ => fail .InvalidConfig { field: "source", reason: "not a valid address" } }
     let base = http.parse_url(current) catch { _ => fail .BadListing("unreadable page address") }
     let next = http.resolve_location(base, link) catch { _ => fail .BadListing("unreadable next page address") }
@@ -93,7 +93,7 @@ priv fn seconds(text: str) -> Option<u64> {
     try { .Some(std.num.parse_u64(text.trim())?) } catch { std.Malformed { .. } | std.Overflow {} => .None }
 }
 
-priv fn response(move reply: http.ClientResponse) -> Response fails { Error } {
+priv fn response(move reply: http.ClientResponse) -> Response fails { FetchError, ReleaseError } {
     let remaining = reply.header("x-ratelimit-remaining") ?? ""
     let retry = reply.header("retry-after") ?? ""
     if reply.status == 429 || (reply.status == 403 && (remaining.trim() == "0" || !retry.trim().is_empty())) {
@@ -117,7 +117,8 @@ priv struct Credentials {
     priv token: str
 }
 
-priv fn request(url: str, accept: Accept, limit: std.NonZeroU64, credentials: Option<Credentials>) -> http.ClientRequest fails { Error } {
+priv fn request(url: str, accept: Accept, limit: std.NonZeroU64, credentials: Option<Credentials>) -> http.ClientRequest
+    fails { ConfigError } {
     let .Some(server) = origin(url) else { fail .InvalidConfig { field: "url", reason: "must be a plain https address" } }
     let req = http.ClientRequest.get(url)
     let max: u64 = limit
@@ -137,7 +138,7 @@ priv fn request(url: str, accept: Accept, limit: std.NonZeroU64, credentials: Op
     req
 }
 
-priv fn set_header(mut req: http.ClientRequest, name: str, value: str) fails { Error } {
+priv fn set_header(mut req: http.ClientRequest, name: str, value: str) fails { ConfigError } {
     req.headers.set(name, value) catch { _ => fail .InvalidConfig { field: "header $name", reason: "not a valid value" } }
 }
 
@@ -161,7 +162,7 @@ priv fn network_reason(kind: http.RequestError) -> str {
     }
 }
 
-priv fn send(req: http.ClientRequest) -> Response needs { http.Client, std.sys.Clock } fails { Error } {
+priv fn send(req: http.ClientRequest) -> Response needs { http.Client, std.sys.Clock } fails { FetchError, ReleaseError } {
     // Share the five-minute budget across all hops without retrying failures.
     let policy = http.RetryConfig.backoff(http.BackoffOptions { attempts: 1, deadline_ms: .Some(300_000) })
     let redirects = http.RedirectConfig { max_redirects: 8, strip_sensitive_cross_origin: true, allow_https_downgrade: false }
@@ -175,7 +176,7 @@ priv fn send(req: http.ClientRequest) -> Response needs { http.Client, std.sys.C
 
 /// HTTP/1.1 over Blood TLS 1.3 with system trust roots. Sends no credentials.
 pub layer Fetch.Anonymous: Fetch needs { std.sys.Clock, http.Client } {
-    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error } {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { ConfigError, FetchError, ReleaseError } {
         send(request(url, accept, limit, .None)?)?
     }
 }
@@ -183,21 +184,23 @@ pub layer Fetch.Anonymous: Fetch needs { std.sys.Clock, http.Client } {
 /// As `Fetch.Anonymous`, but sends `token` to `server`, such as `https://api.github.com`, and to
 /// no other origin, including after a redirect.
 pub layer Fetch.Bearer(move server: str, move token: str): Fetch needs { std.sys.Clock, http.Client } {
-    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error } {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { ConfigError, FetchError, ReleaseError } {
         let credentials = Credentials { origin: server.clone(), token: token.clone() }
         send(request(url, accept, limit, .Some(credentials))?)?
     }
 }
 
-priv fn download(url: str, limit: std.NonZeroU64) -> Vec<u8> needs { Fetch } fails { Error } {
-    let bytes = Fetch.get(url, .Binary, limit)?.data
+priv fn download(asset: Asset, limit: std.NonZeroU64) -> Vec<u8> needs { Fetch }
+    fails { ConfigError, FetchError, ReleaseError } {
+    check_asset(asset)?
+    let bytes = Fetch.get(asset.url, .Binary, limit)?.data
     if bytes.len() > limit { fail .TooLarge { what: "the download", limit: limit } }
-    if bytes.is_empty() { fail .Network { host: host_of(url), reason: "empty download" } }
+    if bytes.is_empty() { fail .Network { host: host_of(asset.url), reason: "empty download" } }
     bytes
 }
 
 /// Releases in the order the source lists them, reading at most `pages` pages.
-pub fn list(from: Source, pages: std.NonZeroU64) -> Listing needs { Fetch } fails { Error } {
+pub fn list(from: Source, pages: std.NonZeroU64) -> Listing needs { Fetch } fails { ConfigError, FetchError, ReleaseError } {
     let source = feed(from)
     let result: Vec<Release> = []
     let groups: Map<str, u64> = Map.new()

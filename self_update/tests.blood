@@ -17,7 +17,7 @@ priv fn asset(name: str) -> Asset { Asset { name: name.clone(), url: "https://ho
 priv fn release(version: str) -> Release { Release { version: version.clone(), assets: [asset("app-x86_64-linux")] } }
 
 /// The version chosen from `releases`, then each skipped one with its reason.
-priv fn chosen(releases: Vec<Release>, config: Config) -> str fails { Error } {
+priv fn chosen(releases: Vec<Release>, config: Config) -> str fails { ConfigError, ReleaseError } {
     let found = choose(config, Listing { releases: releases.clone() })?
     let text = if found.update is .Some(plan) { plan.release.version.clone() } else { "none" }
     for s in found.skipped {
@@ -57,7 +57,7 @@ test "upgrade policy reports what it passes over" {
     config.current_version = "2.0.0"
     assert chosen(releases, config)? == "none"
     config.current_version = "one"
-    assert (try chosen(releases, config)) is .Err(.InvalidConfig { .. })
+    assert try { let _ = chosen(releases, config)?; false } catch { ConfigError.InvalidConfig { .. } => true, _ => ? }
 }
 
 test "exact version" {
@@ -68,12 +68,18 @@ test "exact version" {
     config.upgrade = .Exact("1.0.0")
     assert chosen(releases, config)? == "none"
     config.upgrade = .Exact("0.8.0")
-    assert (try chosen(releases, config)) is .Err(.AssetMissing { .. })
+    assert try { let _ = chosen(releases, config)?; false } catch { ReleaseError.AssetMissing { .. } => true, _ => ? }
     config.upgrade = .Exact("newest")
-    assert (try chosen(releases, config)) is .Err(.InvalidConfig { .. })
+    assert try { let _ = chosen(releases, config)?; false } catch { ConfigError.InvalidConfig { .. } => true, _ => ? }
     config.upgrade = .Exact("3.0.0")
-    assert (try choose(config, Listing { releases: releases.clone() })) is .Err(.ReleaseMissing { .. })
-    assert (try choose(config, Listing { releases: releases.clone(), truncated: true })) is .Err(.BadListing { .. })
+    assert try { let _ = choose(config, Listing { releases: releases.clone() })?; false } catch {
+        ReleaseError.ReleaseMissing { .. } => true
+        _ => ?
+    }
+    assert try { let _ = choose(config, Listing { releases: releases.clone(), truncated: true })?; false } catch {
+        ReleaseError.BadListing { .. } => true
+        _ => ?
+    }
 }
 
 test "prereleases are opt in" {
@@ -141,9 +147,11 @@ test "exact target beats aliases, and Linux C libraries are not mixed up" {
 test "several equally good assets are an error that names them" {
     let config = test_config(org_repo(), "/opt/app")
     let r = Release { version: "1.2.0", assets: [asset("app-linux-x64.zip"), asset("app-linux-x64.tar.gz"), asset("app-linux-x64.deb")] }
-    let result = try match_asset(config, r)
-    assert result is .Err(.AssetAmbiguous { .. })
-    if result is .Err(e) { assert "$e".ends_with("2 files for this platform: app-linux-x64.zip, app-linux-x64.tar.gz") }
+    let message = try { let _ = match_asset(config, r)?; "unexpected success" } catch {
+        ReleaseError.AssetAmbiguous { version, names } => std.text.show(ReleaseError.AssetAmbiguous { version: version, names: names })
+        _ => ?
+    }
+    assert message.ends_with("2 files for this platform: app-linux-x64.zip, app-linux-x64.tar.gz")
 }
 
 test "platform names" {
@@ -162,24 +170,31 @@ test "named asset pattern" {
     let found = match_asset(config, r)?
     assert found is .Some(a) && a.name.ends_with(".zip")
     config.asset = .Named("{{ bin }}")
-    assert (try match_asset(config, r)) is .Err(.InvalidConfig { .. })
+    assert try { let _ = match_asset(config, r)?; false } catch { ConfigError.InvalidConfig { .. } => true, _ => ? }
     config.asset = .Named("other")
     assert match_asset(config, r)? is .None
     config.asset = .Named("plain")
-    assert (try match_asset(config, Release { version: "1.2.0", assets: [Asset { name: "plain", url: "http://host/plain" }] })) is .Err(.BadListing { .. })
+    assert try {
+        let _ = match_asset(config, Release { version: "1.2.0", assets: [Asset { name: "plain", url: "http://host/plain" }] })?
+        false
+    } catch {
+        ReleaseError.BadListing { .. } => true
+        _ => ?
+    }
     config.asset = .Named("a/b")
-    assert (try match_asset(config, Release { version: "1.2.0", assets: [asset("a/b")] })) is .Err(.UnsafeName { .. })
+    assert try { let _ = match_asset(config, Release { version: "1.2.0", assets: [asset("a/b")] })?; false } catch {
+        ReleaseError.UnsafeName { .. } => true
+        _ => ?
+    }
 }
 
 test "errors read as one line without URLs or unsafe names" {
-    let cases: Vec<(Error, str)> = [
-        (.HttpStatus { host: "example.org", status: 404 }, "example.org answered HTTP 404"),
-        (.RateLimited(.Some(60)), "rate limited by the release server, retry in 60 seconds"),
-        (.Untrusted { asset: "app", why: .Mismatch }, "app failed verification: the checksum or signature is wrong"),
-        (.UnsafeName("a\nb"), "unsafe file name")
-    ]
-    for item in cases {
-        let error = item.0.clone()
-        assert "$error" == item.1
-    }
+    let status = FetchError.HttpStatus { host: "example.org", status: 404 }
+    let retry = FetchError.RateLimited(.Some(60))
+    let trust = TrustError.Untrusted { asset: "app", why: .Mismatch }
+    let unsafe = ReleaseError.UnsafeName("a\nb")
+    assert "$status" == "example.org answered HTTP 404"
+    assert "$retry" == "rate limited by the release server, retry in 60 seconds"
+    assert "$trust" == "app failed verification: the checksum or signature is wrong"
+    assert "$unsafe" == "unsafe file name"
 }

@@ -59,5 +59,8 @@ test "refuse ZIP symlink and excess decompression" {
 test "reject unsafe remote names and traversal" {
     for s in ["..", ".", "", "/root", "C:relative", "a\\b", "a\nb"] { assert !safe_name(s) }
     assert !safe_member("bin/../evil")
-    assert (try member_path("{{version}}/app", [("version", "../bad")])) is .Err(.UnsafeName { .. })
+    assert try { let _ = member_path("{{version}}/app", [("version", "../bad")])?; false } catch {
+        ReleaseError.UnsafeName { .. } => true
+        _ => ?
+    }
 }

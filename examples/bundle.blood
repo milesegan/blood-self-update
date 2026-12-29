@@ -3,7 +3,11 @@ namespace demo.bundle
 /// Replaces the macOS app that `executable` runs from. `.None` when it can't be replaced or
 /// nothing newer fits.
 pub fn update_app(executable: str) -> Option<self_update.Installed>
-    needs { self_update.Fetch, self_update.Verifier, std.sys.Env, std.sys.Fs, std.sys.Process } fails { self_update.Error } {
+    needs { self_update.Fetch, self_update.Verifier, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails {
+        self_update.ConfigError, self_update.FetchError, self_update.ReleaseError,
+        self_update.TrustError, self_update.InstallError
+    } {
     let .Some(app) = self_update.enclosing_app(executable) else { return .None }
     let destination = self_update.Destination.Bundle { path: app, member: "Demo.app" }
     if !self_update.can_replace(destination) { return .None }
@@ -20,7 +24,7 @@ pub fn update_app(executable: str) -> Option<self_update.Installed>
     let staged = plan.download()?.stage()?
     if !signed_by_us(staged.path()) {
         self_update.Staged.discard(move staged)
-        fail self_update.Error.Untrusted { asset: asset, why: .Rejected("codesign did not accept it") }
+        fail self_update.TrustError.Untrusted { asset: asset, why: .Rejected("codesign did not accept it") }
     }
     .Some(self_update.Staged.commit(move staged)?)
 }

@@ -1,9 +1,9 @@
 namespace self_update
 
-priv fn offline() -> Error { .Network { host: "test", reason: "offline" } }
+priv fn offline() -> FetchError { .Network { host: "test", reason: "offline" } }
 
 priv layer Fake: Fetch {
-    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error } {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response {
         if accept == .Binary { return Response { data: std.bytes.of_str("hello") } }
         Response { data: std.bytes.of_str(r#"[{"tag_name":"v1.2.3","body":null,"assets":[{"name":"app-x86_64-linux","url":"https://example.org/app"}]}]"#) }
     }
@@ -17,8 +17,12 @@ test "forge listing" {
 }
 
 test "invalid native URL fails before connecting" {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), Fetch.Anonymous } {
-        assert (try download("file:///tmp/test", 50)) is .Err(.InvalidConfig { .. })
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Anonymous } {
+        assert try { let _ = Fetch.get("file:///tmp/test", .Binary, 50)?; false } catch {
+            ConfigError.InvalidConfig { .. } => true
+            _ => ?
+        }
+        assert http.ClientStubCtrl.request_count() == 0
     }
 }
 
@@ -38,10 +42,16 @@ test "update installs once verified and otherwise leaves the program alone" {
         config.current_version = "1.0.0"
         std.sys.write_text(dest, "old")?
         provide { Verifier.Pinned("sha256:00") } {
-            assert (try update(config)) is .Err(.Untrusted { why: .Mismatch, .. })
+            assert try { let _ = update(config)?; false } catch {
+                TrustError.Untrusted { why: .Mismatch, .. } => true
+                _ => ?
+            }
         }
         assert std.sys.Fs.read_text(dest)? == "old" && std.sys.Fs.list(temp.path())?.len() == 1
-        assert (try download("https://example.org/app", 2)) is .Err(.TooLarge { .. })
+        assert try { let _ = download(asset("app"), 2)?; false } catch {
+            ReleaseError.TooLarge { .. } => true
+            _ => ?
+        }
     }
 }
 
@@ -61,7 +71,7 @@ test "check interval" {
 }
 
 priv layer Bucket: Fetch {
-    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error } {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { FetchError } {
         if origin(url) != .Some("https://bucket.example") { fail offline() }
         let data = if url.contains("continuation-token=") {
             "<ListBucketResult><Contents><Key>app-v1.2.0-x86_64-unknown-linux-gnu</Key></Contents></ListBucketResult>"
@@ -84,12 +94,24 @@ test "S3 variants across pages" {
 test "HTTP throttling and page metadata" {
     let headers = http.ClientHeaders.new()
     headers.set("X-RateLimit-Remaining", "0")?
-    assert (try response(http.ClientResponse { status: 403, headers: headers })) is .Err(.RateLimited(.None))
-    assert (try response(http.ClientResponse { status: 403 })) is .Err(.HttpStatus { status: 403, .. })
+    assert try { let _ = response(http.ClientResponse { status: 403, headers: headers })?; false } catch {
+        FetchError.RateLimited(.None) => true
+        _ => ?
+    }
+    assert try { let _ = response(http.ClientResponse { status: 403 })?; false } catch {
+        FetchError.HttpStatus { status: 403, .. } => true
+        _ => ?
+    }
     let retry = http.ClientHeaders.new()
     retry.set("Retry-After", "60")?
-    assert (try response(http.ClientResponse { status: 403, headers: retry })) is .Err(.RateLimited(.Some(60)))
-    assert (try response(http.ClientResponse { status: 429 })) is .Err(.RateLimited(.None))
+    assert try { let _ = response(http.ClientResponse { status: 403, headers: retry })?; false } catch {
+        FetchError.RateLimited(.Some(60)) => true
+        _ => ?
+    }
+    assert try { let _ = response(http.ClientResponse { status: 429 })?; false } catch {
+        FetchError.RateLimited(.None) => true
+        _ => ?
+    }
     let links = http.ClientHeaders.new()
     links.append("Link", "<url>; rel=\"prev\"")?
     assert response(http.ClientResponse { status: 200, headers: links.clone() })?.next is .None
@@ -98,7 +120,7 @@ test "HTTP throttling and page metadata" {
 }
 
 priv layer Pages: Fetch {
-    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { Error } {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { FetchError } {
         let start = "https://host/api/v1/repos/org/repo/releases?limit=50&page="
         let first = url == "${start}1"
         if !first && url != "${start}2" { fail offline() }
@@ -142,7 +164,7 @@ test "native redirects keep binary bytes and strip cross-origin credentials" {
         let req = request("https://api.example/start", .Binary, 4, api_token("example-token"))?
         assert req.timeout == http.ClientTimeout { connect_ms: 0, headers_ms: 0, idle_ms: 0, total_ms: 300_000 }
         provide { Fetch.Bearer("https://api.example", "example-token") } {
-            assert download("https://api.example/start", 4)? == bytes
+            assert download(Asset { name: "app", url: "https://api.example/start" }, 4)? == bytes
         }
         let requests = http.ClientStubCtrl.requests()
         assert requests.len() == 3
@@ -163,16 +185,16 @@ test "native failures enforce HTTPS, byte and redirect limits" {
         let url = "https://example.org/data"
         let req = request(url, .Listing, 2, .None)?
         http.ClientStubCtrl.on_get("/data", 200, "too big")
-        assert (try send(req)) is .Err(.TooLarge { .. })
+        assert try { let _ = send(req)?; false } catch { ReleaseError.TooLarge { .. } => true, _ => ? }
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.clear_requests()
         redirect("/data", "http://example.org/plain")?
-        assert (try send(req)) is .Err(.Network { .. })
+        assert try { let _ = send(req)?; false } catch { FetchError.Network { .. } => true, _ => ? }
         assert http.ClientStubCtrl.request_count() == 1
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.clear_requests()
         redirect("/data", "/data")?
-        assert (try send(req)) is .Err(.Network { .. })
+        assert try { let _ = send(req)?; false } catch { FetchError.Network { .. } => true, _ => ? }
         assert http.ClientStubCtrl.request_count() == 9
         assert http.ClientStubCtrl.open_body_count() == 0
     }
@@ -202,7 +224,10 @@ test "forge follows same-origin cursor and rejects foreign links" {
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.clear_requests()
         first_page("<https://other.example/list>; rel=next")?
-        assert (try list(.Github { owner: "a", repo: "b" }, 32)) is .Err(.BadListing { .. })
+        assert try { let _ = list(.Github { owner: "a", repo: "b" }, 32)?; false } catch {
+            ReleaseError.BadListing { .. } => true
+            _ => ?
+        }
         assert http.ClientStubCtrl.request_count() == 1
     }
 }
@@ -228,7 +253,10 @@ test "redirected listing uses final path but pins configured origin" {
             if host == "api.github.com" {
                 assert list(.Github { owner: "a", repo: "b" }, 32)?.releases.len() == 1
             } else {
-                assert (try list(.Github { owner: "a", repo: "b" }, 32)) is .Err(.BadListing { .. })
+                assert try { let _ = list(.Github { owner: "a", repo: "b" }, 32)?; false } catch {
+                    ReleaseError.BadListing { .. } => true
+                    _ => ?
+                }
             }
         }
     }

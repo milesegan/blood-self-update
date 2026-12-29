@@ -11,62 +11,113 @@ pub enum Distrust {
     Rejected { reason: str }
 }
 
-/// `"$e"` gives one readable line. It names hosts, never full URLs, which can hold tokens.
-@derive(Eq)
-pub enum Error {
-    InvalidConfig { field: str, reason: str }
-    Network { host: str, reason: str }
-    /// `retry_after` is in seconds, when the server says.
-    RateLimited { retry_after: Option<u64> }
-    HttpStatus { host: str, status: u64 }
-    BadListing { reason: str }
-    ReleaseMissing { version: str }
-    AssetMissing { version: str }
-    /// Several files fit the platform equally well. Set `Config.asset` to name one.
-    AssetAmbiguous { version: str, names: Vec<str> }
-    Untrusted { asset: str, why: Distrust }
-    TooLarge { what: str, limit: u64 }
-    BadArchive { asset: str, reason: str }
-    MemberMissing { asset: str, member: str }
-    /// The name is left out of the text because it may hold control characters.
-    UnsafeName { name: str }
-    Io { step: str, cause: std.sys.IoError }
-    /// `rollback` found no previous version.
-    NoBackup { path: str }
-}
-
 /// `: a, b`, or nothing if a name isn't safe to print.
 priv fn listed(names: Vec<str>) -> str {
     for name in names { if !safe_name(name) { return "" } }
     ": ${std.text.join(names, ", ")}"
 }
 
-impl Show for Error {
-    fn show(x: Error, mut s: str) {
+/// Invalid settings, credentials or verifier configuration.
+@derive(Eq)
+pub enum ConfigError {
+    InvalidConfig { field: str, reason: str }
+}
+
+impl Show for ConfigError {
+    fn show(x: ConfigError, mut s: str) {
         s.push(match x {
             .InvalidConfig { field, reason } => "invalid $field: $reason"
+        })
+    }
+}
+
+/// Transport failures and server responses. Only the host is shown, as URLs may hold tokens.
+@derive(Eq)
+pub enum FetchError {
+    Network { host: str, reason: str }
+    /// `retry_after` is in seconds, when the server says.
+    RateLimited { retry_after: Option<u64> }
+    HttpStatus { host: str, status: u64 }
+}
+
+impl Show for FetchError {
+    fn show(x: FetchError, mut s: str) {
+        s.push(match x {
             .Network { host, reason } => "could not reach $host: $reason"
             .RateLimited { retry_after } => match retry_after {
                 .Some(seconds) => "rate limited by the release server, retry in $seconds seconds"
                 .None => "rate limited by the release server"
             }
             .HttpStatus { host, status } => "$host answered HTTP $status"
+        })
+    }
+}
+
+/// Release selection, metadata, size limits and archive contents.
+@derive(Eq)
+pub enum ReleaseError {
+    BadListing { reason: str }
+    ReleaseMissing { version: str }
+    AssetMissing { version: str }
+    /// Several files fit the platform equally well. Set `Config.asset` to name one.
+    AssetAmbiguous { version: str, names: Vec<str> }
+    TooLarge { what: str, limit: u64 }
+    BadArchive { asset: str, reason: str }
+    MemberMissing { asset: str, member: str }
+    /// The name is left out of the text because it may hold control characters.
+    UnsafeName { name: str }
+}
+
+impl Show for ReleaseError {
+    fn show(x: ReleaseError, mut s: str) {
+        s.push(match x {
             .BadListing { reason } => "unreadable release list: $reason"
             .ReleaseMissing { version } => "no release $version"
             .AssetMissing { version } => "release $version has no file for this platform"
             .AssetAmbiguous { version, names } => "release $version has ${names.len()} files for this platform${listed(names)}"
+            .TooLarge { what, limit } => "$what is over $limit bytes"
+            .BadArchive { asset, reason } => "cannot unpack $asset: $reason"
+            .MemberMissing { asset, member } => "$asset has no $member"
+            .UnsafeName { .. } => "unsafe file name"
+        })
+    }
+}
+
+/// A verifier refused the downloaded bytes.
+@derive(Eq)
+pub enum TrustError {
+    Untrusted { asset: str, why: Distrust }
+}
+
+impl Show for TrustError {
+    fn show(x: TrustError, mut s: str) {
+        s.push(match x {
             .Untrusted { asset, why } => match why {
                 .Missing => "$asset cannot be verified: no checksum or signature for it"
                 .Mismatch => "$asset failed verification: the checksum or signature is wrong"
                 .Unsupported => "$asset cannot be verified: unsupported checksum or signature"
                 .Rejected { reason } => "$asset failed verification: $reason"
             }
-            .TooLarge { what, limit } => "$what is over $limit bytes"
-            .BadArchive { asset, reason } => "cannot unpack $asset: $reason"
-            .MemberMissing { asset, member } => "$asset has no $member"
-            .UnsafeName { .. } => "unsafe file name"
+        })
+    }
+}
+
+/// Local staging, replacement and rollback failures.
+@derive(Eq)
+pub enum InstallError {
+    Io { step: str, cause: std.sys.IoError }
+    /// `rollback` found no previous version.
+    NoBackup { path: str }
+    /// The existing path is a link or has the wrong type. `directory` is the expected kind.
+    WrongKind { path: str, directory: bool }
+}
+
+impl Show for InstallError {
+    fn show(x: InstallError, mut s: str) {
+        s.push(match x {
             .Io { step, cause } => "could not $step ${cause.path}: ${cause.kind.message()}"
             .NoBackup { path } => "no previous version of $path"
+            .WrongKind { path, directory } => if directory { "$path is not a directory" } else { "$path is not a regular file" }
         })
     }
 }

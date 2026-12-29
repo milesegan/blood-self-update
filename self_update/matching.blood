@@ -78,7 +78,7 @@ priv fn variables(config: Config, release: Release) -> Vec<(str, str)> {
 }
 
 /// The one asset to install from `release`, or `.None` when it has nothing for this platform.
-priv fn match_asset(config: Config, release: Release) -> Option<Asset> fails { Error } {
+priv fn match_asset(config: Config, release: Release) -> Option<Asset> fails { ConfigError, ReleaseError } {
     let found: Vec<Asset> = []
     match config.asset {
         .Auto => found = platform_assets(release, config.platform)
@@ -97,7 +97,12 @@ priv fn match_asset(config: Config, release: Release) -> Option<Asset> fails { E
         fail .AssetAmbiguous { version: release.version.clone(), names: [a.name.clone() for a in found] }
     }
     let asset = found[0].clone()
+    check_asset(asset)?
+    .Some(asset)
+}
+
+/// Applies to the selected asset and any companions requested by a verifier.
+priv fn check_asset(asset: Asset) fails { ReleaseError } {
     if !safe_name(asset.name) { fail .UnsafeName(asset.name.clone()) }
     if origin(asset.url) is .None { fail .BadListing("${asset.name} has no https address") }
-    .Some(asset)
 }

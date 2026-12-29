@@ -13,7 +13,7 @@ pub struct Platform {
 }
 
 /// This build's OS and the CPU it is running on. Assumes GNU on Linux.
-pub fn Platform.host() -> Platform needs { std.sys.Env } fails { Error } {
+pub fn Platform.host() -> Platform needs { std.sys.Env } fails { ConfigError } {
     let .Some(arch) = std.os.host_arch() else {
         fail .InvalidConfig { field: "platform", reason: "unknown processor" }
     }
@@ -78,10 +78,10 @@ pub fn Destination.path(d: Destination) -> str {
     }
 }
 
-priv fn bad_destination(reason: str) -> Error { .InvalidConfig { field: "destination", reason: reason.clone() } }
+priv fn bad_destination(reason: str) -> ConfigError { .InvalidConfig { field: "destination", reason: reason.clone() } }
 
 /// Finds mistakes that need no disk access, so they show up before a download.
-priv fn check_destination(d: Destination) fails { Error } {
+priv fn check_destination(d: Destination) fails { ConfigError } {
     let path = d.path()
     let parts = path.split("/")
     if !path.starts_with("/") || !safe_name(parts[parts.len() - 1]) || !clean(path) {
@@ -90,6 +90,17 @@ priv fn check_destination(d: Destination) fails { Error } {
     if d is .Tree { files, .. } {
         if files.is_empty() { fail bad_destination("maps no files") }
         for file in files { if !safe_member(file.path) { fail bad_destination("has an unsafe file path") } }
+    }
+}
+
+/// Selection needs a one-to-one mapping. Rollback only needs the destination.
+priv fn check_mappings(files: Vec<Mapping>) fails { ConfigError } {
+    let members: Set<str> = Set.new()
+    let paths: Set<str> = Set.new()
+    for file in files {
+        if !safe_member(file.member) { fail bad_destination("has an unsafe archive member") }
+        if !members.insert(file.member.clone()) { fail bad_destination("maps the same member twice") }
+        if !paths.insert(file.path.clone()) { fail bad_destination("writes the same file twice") }
     }
 }
 

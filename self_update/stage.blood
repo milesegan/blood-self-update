@@ -18,14 +18,15 @@ pub linear struct Staged {
 pub fn Staged.path(s: Staged) -> str { s.root.clone() }
 
 /// Unpacks the update beside the destination.
-pub fn Verified.stage(move v: Verified) -> Staged needs { std.sys.Fs } fails { Error } {
+pub fn Verified.stage(move v: Verified) -> Staged needs { std.sys.Fs } fails { ReleaseError, InstallError } {
     try { unpack(v.plan, v.data)? } catch {
         std.sys.IoError { kind, path } => fail .Io { step: "stage", cause: std.sys.IoError { kind: kind, path: path } }
         e => fail e
     }
 }
 
-priv fn unpack(plan: Plan, data: Vec<u8>) -> Staged needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn unpack(plan: Plan, data: Vec<u8>) -> Staged needs { std.sys.Fs }
+    fails { ReleaseError, InstallError, std.sys.IoError } {
     let destination = plan.config.destination.clone()
     let limit = plan.config.limits.unpacked
     let asset = plan.asset.name.clone()
@@ -64,7 +65,8 @@ priv fn unpack(plan: Plan, data: Vec<u8>) -> Staged needs { std.sys.Fs } fails {
     }
 }
 
-priv fn mapped_files(asset: str, data: Vec<u8>, files: Vec<Mapping>, limit: std.NonZeroU64) -> Vec<Vec<u8>> fails { Error } {
+priv fn mapped_files(asset: str, data: Vec<u8>, files: Vec<Mapping>, limit: std.NonZeroU64) -> Vec<Vec<u8>>
+    fails { ReleaseError } {
     let payloads = members(asset, data, [file.member.clone() for file in files], limit)?
     for i in 0..files.len() {
         if files[i].executable && payloads[i].is_empty() { fail bad_archive(asset, "${files[i].member} is empty") }
@@ -73,7 +75,7 @@ priv fn mapped_files(asset: str, data: Vec<u8>, files: Vec<Mapping>, limit: std.
 }
 
 /// Keeps the permissions of the file being replaced, adjusted for whether it can run.
-priv fn file_mode(path: str, executable: bool) -> u32 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn file_mode(path: str, executable: bool) -> u32 needs { std.sys.Fs } fails { InstallError, std.sys.IoError } {
     if !std.sys.Fs.exists(path)? { return if executable { 493 } else { 420 } }
     expect_kind(path, false)?
     let mode = std.sys.Fs.stat(path)?.mode.to_u32() & 511
@@ -83,7 +85,7 @@ priv fn file_mode(path: str, executable: bool) -> u32 needs { std.sys.Fs } fails
 /// Moves the new version into place, keeping the old one if configured. A failure leaves the
 /// installed version as it was. If the old one can't be kept or put back either, the update stands
 /// and `previous` is `.None`. A running program keeps its open files.
-pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs } fails { Error } {
+pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs } fails { InstallError } {
     let Staged { dir, root, destination, keep_previous, version } = move s
     defer remove_quiet(dir)
     let path = destination.path()
@@ -102,7 +104,7 @@ pub fn Staged.discard(move s: Staged) needs { std.sys.Fs } {
 }
 
 priv fn swap(dir: str, root: str, path: str, is_dir: bool, keep: bool) -> Option<str>
-    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    needs { std.sys.Fs } fails { InstallError, std.sys.IoError } {
     if !std.sys.Fs.exists(path)? {
         std.sys.Fs.rename(root, path)?
         sync_parent(path)
@@ -151,7 +153,7 @@ priv fn second_name(path: str, name: str) needs { std.sys.Fs } fails { std.sys.I
 
 /// Puts back the version that the last update replaced. It works from the path alone, so a new
 /// process can call it. Only one version is kept, so it works once per update.
-pub fn rollback(destination: Destination) needs { std.sys.Fs } fails { Error } {
+pub fn rollback(destination: Destination) needs { std.sys.Fs } fails { ConfigError, InstallError } {
     check_destination(destination)?
     try { restore(destination.path(), !(destination is .File { .. }))? } catch {
         std.sys.IoError { kind, path } => fail .Io { step: "restore", cause: std.sys.IoError { kind: kind, path: path } }
@@ -159,7 +161,7 @@ pub fn rollback(destination: Destination) needs { std.sys.Fs } fails { Error } {
     }
 }
 
-priv fn restore(path: str, is_dir: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn restore(path: str, is_dir: bool) needs { std.sys.Fs } fails { InstallError, std.sys.IoError } {
     let backup = backup_path(path)
     if !std.sys.Fs.exists(backup)? { fail .NoBackup(path.clone()) }
     expect_kind(backup, is_dir)?
@@ -184,7 +186,7 @@ pub fn can_replace(destination: Destination) -> bool needs { std.sys.Fs } {
     dir is .Some(_)
 }
 
-priv fn probe(destination: Destination) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn probe(destination: Destination) -> str needs { std.sys.Fs } fails { ConfigError, std.sys.IoError } {
     check_destination(destination)?
     let dir = make_stage(destination.path())?
     std.sys.Fs.remove_tree(dir)?
@@ -217,10 +219,11 @@ priv fn make_stage(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoErro
     fail std.sys.io(.Exists, path)
 }
 
-priv fn expect_kind(path: str, is_dir: bool) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn expect_kind(path: str, is_dir: bool) needs { std.sys.Fs } fails { InstallError, std.sys.IoError } {
     let kind = std.sys.Fs.lstat(path)?.kind
-    if is_dir && kind != .Dir { fail bad_destination("$path is not a directory") }
-    if !is_dir && kind != .File { fail bad_destination("$path is not a regular file") }
+    if (is_dir && kind != .Dir) || (!is_dir && kind != .File) {
+        fail .WrongKind { path: path.clone(), directory: is_dir }
+    }
 }
 
 /// Writes a new file with exactly `mode`. The umask of whoever runs the update must not decide who

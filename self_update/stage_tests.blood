@@ -1,12 +1,13 @@
 namespace self_update
 
 /// Skips the network and the verifier, which have their own tests.
-priv fn verified(config: Config, name: str, data: [u8]) -> Verified fails { Error } {
+priv fn verified(config: Config, name: str, data: [u8]) -> Verified fails { ConfigError, ReleaseError } {
     let plan = plan_for(config, Release { version: "2.0.0" }, asset(name))?
     Verified { plan: move plan, data: std.slice.to_vec(data) }
 }
 
-priv fn install(config: Config, body: str) -> Installed needs { std.sys.Fs } fails { Error } {
+priv fn install(config: Config, body: str) -> Installed needs { std.sys.Fs }
+    fails { ConfigError, ReleaseError, InstallError } {
     verified(config, "app", body)?.install()?
 }
 
@@ -31,7 +32,7 @@ test "a file is replaced, kept and rolled back once" {
         let config = test_config(org_repo(), path)
         assert install(config, "one")?.previous is .None
         assert listing(temp.path())? == "app" && mode(path)? == 493
-        assert (try rollback(config.destination)) is .Err(.NoBackup { .. })
+        assert try { rollback(config.destination)?; false } catch { InstallError.NoBackup { .. } => true, _ => ? }
 
         let done = install(config, "two")?
         assert done.version == "2.0.0" && done.previous == .Some(temp.join(".app.previous")?)
@@ -41,7 +42,7 @@ test "a file is replaced, kept and rolled back once" {
         rollback(config.destination)?
         assert std.sys.Fs.read_text(path)? == "two" && mode(path)? == 493
         assert listing(temp.path())? == "app"
-        assert (try rollback(config.destination)) is .Err(.NoBackup { .. })
+        assert try { rollback(config.destination)?; false } catch { InstallError.NoBackup { .. } => true, _ => ? }
     }
 }
 
@@ -54,7 +55,7 @@ test "without keep_previous nothing is left behind, not even an older version" {
         config.keep_previous = false
         assert install(config, "three")?.previous is .None
         assert listing(temp.path())? == "app"
-        assert (try rollback(config.destination)) is .Err(.NoBackup { .. })
+        assert try { rollback(config.destination)?; false } catch { InstallError.NoBackup { .. } => true, _ => ? }
     }
 }
 
@@ -115,7 +116,10 @@ test "a directory is replaced by exactly the mapped files" {
 
         files.push(Mapping { member: "missing", path: "bin/other" })
         config.destination = .Tree { path: path.clone(), files: files }
-        assert (try verified(config, "app.zip", archive.to_bytes())?.install()) is .Err(.MemberMissing { .. })
+        assert try { let _ = verified(config, "app.zip", archive.to_bytes())?.install()?; false } catch {
+            ReleaseError.MemberMissing { .. } => true
+            _ => ?
+        }
         assert std.sys.Fs.read_text("$path/bin/app")? == "new" && listing(temp.path())? == ".App.previous App"
     }
 }
@@ -125,14 +129,19 @@ test "bad destinations are refused before anything is downloaded" {
     let listing = Listing { releases: [release("1.1.0")] }
     let bad: Vec<Destination> = [
         .File { path: "app" }, .File { path: "/opt/" }, .File { path: "/opt/.." }, .File { path: "/opt/a\nb" },
-        .Tree { path: "/opt/app", files: [] }, .Tree { path: "/opt/app", files: [Mapping { member: "a", path: "../a" }] }
+        .Tree { path: "/opt/app", files: [] }, .Tree { path: "/opt/app", files: [Mapping { member: "a", path: "../a" }] },
+        .Tree { path: "/opt/app", files: [Mapping { member: "a", path: "a" }, Mapping { member: "a", path: "b" }] },
+        .Tree { path: "/opt/app", files: [Mapping { member: "a", path: "a" }, Mapping { member: "b", path: "a" }] },
+        .Tree { path: "/opt/app", files: [Mapping { member: "../a", path: "a" }] },
+        .File { path: "/opt/app", member: "../{{ name }}" }
     ]
     for d in bad {
         config.destination = d.clone()
-        assert (try choose(config, listing)) is .Err(.InvalidConfig { field: "destination", .. })
+        assert try { let _ = choose(config, listing)?; false } catch {
+            ConfigError.InvalidConfig { field: "destination", .. } => true
+            _ => ?
+        }
     }
-    config.destination = .File { path: "/opt/app", member: "../{{ name }}" }
-    assert (try choose(config, listing)) is .Err(.UnsafeName { .. })
 }
 
 test "refuse links and the wrong kind of destination" {
@@ -143,11 +152,17 @@ test "refuse links and the wrong kind of destination" {
         let link = temp.join("link")?
         std.sys.write_text(target, "old")?
         std.sys.Fs.symlink(target, link)?
-        assert (try install(test_config(org_repo(), link), "new")) is .Err(.InvalidConfig { .. })
+        assert try { let _ = install(test_config(org_repo(), link), "new")?; false } catch {
+            InstallError.WrongKind { .. } => true
+            _ => ?
+        }
         assert std.sys.Fs.read_link(link)? == target && std.sys.Fs.read_text(target)? == "old"
         let dir = temp.join("dir")?
         std.sys.Fs.make_dir_all(dir)?
-        assert (try install(test_config(org_repo(), dir), "new")) is .Err(.InvalidConfig { .. })
+        assert try { let _ = install(test_config(org_repo(), dir), "new")?; false } catch {
+            InstallError.WrongKind { .. } => true
+            _ => ?
+        }
         assert listing(temp.path())? == "dir link target"
     }
 }
@@ -180,7 +195,10 @@ test "a commit that fails part way puts everything back" {
         for body in ["one", "two"] { let _ = install(config, body)? }
         for suffix in ["/app", "/.app.previous"] {
             provide { NoMove(suffix.clone()) } {
-                assert (try install(config, "three")) is .Err(.Io { step: "install", .. })
+                assert try { let _ = install(config, "three")?; false } catch {
+                    InstallError.Io { step: "install", .. } => true
+                    _ => ?
+                }
             }
             assert std.sys.Fs.read_text(path)? == "two"
             assert std.sys.Fs.read_text(temp.join(".app.previous")?)? == "one"
@@ -199,7 +217,10 @@ test "a directory commit that fails part way puts everything back" {
         for body in ["one", "two"] { let _ = verified(config, "app.zip", zipped(body)?)?.install()? }
         for suffix in ["/App", "/.App.previous"] {
             provide { NoMove(suffix.clone()) } {
-                assert (try verified(config, "app.zip", zipped("three")?)?.install()) is .Err(.Io { step: "install", .. })
+                assert try { let _ = verified(config, "app.zip", zipped("three")?)?.install()?; false } catch {
+                    InstallError.Io { step: "install", .. } => true
+                    _ => ?
+                }
             }
             assert std.sys.Fs.read_text("$path/app")? == "two"
             assert std.sys.Fs.read_text(temp.join(".App.previous/app")?)? == "one"
@@ -231,9 +252,11 @@ test "file failures say what went wrong and where" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
-        let result = try install(test_config(org_repo(), temp.join("missing/app")?), "new")
-        assert result is .Err(.Io { .. })
-        if result is .Err(e) { assert "$e".starts_with("could not stage ") && "$e".contains("missing") }
+        let message = try { let _ = install(test_config(org_repo(), temp.join("missing/app")?), "new")?; "unexpected success" } catch {
+            InstallError.Io { step, cause } => std.text.show(InstallError.Io { step: step, cause: cause })
+            _ => ?
+        }
+        assert message.starts_with("could not stage ") && message.contains("missing")
     }
 }
 

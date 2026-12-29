@@ -46,7 +46,10 @@ namespace demo.update
 priv const PUBLISHER: str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
 
 /// Replaces a single executable. Edit the names before you run it.
-pub fn main() fails { self_update.Error, std.sys.IoError } {
+pub fn main() fails {
+    self_update.ConfigError, self_update.FetchError, self_update.ReleaseError,
+    self_update.TrustError, self_update.InstallError, std.sys.IoError
+} {
     provide {
         std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
         self_update.Fetch.Anonymous,
@@ -97,7 +100,11 @@ namespace demo.bundle
 /// Replaces the macOS app that `executable` runs from. `.None` when it can't be replaced or
 /// nothing newer fits.
 pub fn update_app(executable: str) -> Option<self_update.Installed>
-    needs { self_update.Fetch, self_update.Verifier, std.sys.Env, std.sys.Fs, std.sys.Process } fails { self_update.Error } {
+    needs { self_update.Fetch, self_update.Verifier, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails {
+        self_update.ConfigError, self_update.FetchError, self_update.ReleaseError,
+        self_update.TrustError, self_update.InstallError
+    } {
     let .Some(app) = self_update.enclosing_app(executable) else { return .None }
     let destination = self_update.Destination.Bundle { path: app, member: "Demo.app" }
     if !self_update.can_replace(destination) { return .None }
@@ -114,7 +121,7 @@ pub fn update_app(executable: str) -> Option<self_update.Installed>
     let staged = plan.download()?.stage()?
     if !signed_by_us(staged.path()) {
         self_update.Staged.discard(move staged)
-        fail self_update.Error.Untrusted { asset: asset, why: .Rejected("codesign did not accept it") }
+        fail self_update.TrustError.Untrusted { asset: asset, why: .Rejected("codesign did not accept it") }
     }
     .Some(self_update.Staged.commit(move staged)?)
 }
@@ -214,10 +221,45 @@ There is no default. Leaving out a `Verifier` is a compile error.
 - `.File` reads plain files, gzip, XZ, TAR, TGZ, TXZ and ZIP. Its `member` is the exact path in the
   archive, `{{ name }}` by default, and is ignored for plain files.
 - `.Tree` replaces a **whole directory** with the files you list. Files you don't list disappear.
+  Each archive member and each destination path can occur only once.
 - `.Tree` and `.Bundle` need a filesystem that can exchange two directories. Symlinked
   destinations are refused.
-- A failure leaves the installed version in place and removes what was staged. `"$e"` turns any
-  `Error` into one readable line that never contains a full URL.
+- A failure leaves the installed version in place and removes what was staged.
+
+The five error enums replace `self_update.Error`. Each implements `Eq` and `Show`.
+Catch a specific variant and use `_ => ?` to propagate the other failures.
+
+```blood
+let found = self_update.check(config) catch {
+    self_update.FetchError.RateLimited { .. } => return
+    _ => ?
+}
+```
+
+| Type | What to check |
+|---|---|
+| `ConfigError` | Settings, destination paths, credentials or verifier configuration |
+| `FetchError` | Connectivity, HTTP status or a rate limit's optional `retry_after` in seconds |
+| `ReleaseError` | Listing, asset selection, unsafe names, size limits or archive contents |
+| `TrustError` | `Untrusted` carries the asset name and a `Distrust` reason |
+| `InstallError` | Local I/O, a destination of the wrong kind or a missing backup |
+
+| Operation | Possible failures |
+|---|---|
+| `choose` | `ConfigError`, `ReleaseError` |
+| `Fetch.get`, `list`, `check` | `ConfigError`, `FetchError`, `ReleaseError` |
+| `Verifier.verify`, `plan.download` | `ConfigError`, `FetchError`, `ReleaseError`, `TrustError` |
+| `verified.stage`, `verified.install` | `ReleaseError`, `InstallError` |
+| `staged.commit` | `InstallError` |
+| `rollback` | `ConfigError`, `InstallError` |
+| `update` | All five |
+
+An unsafe destination mapping raises `ConfigError`. An unsafe name or invalid HTTPS
+address in a selected asset, signature or checksum file raises `ReleaseError` before
+the fetch layer runs. A missing signature or checksum raises `TrustError`.
+
+Custom layers can declare just the failures they use. To print `"$e"` in a catch arm,
+handle enough variants first that only one error type remains.
 
 ## Not included
 

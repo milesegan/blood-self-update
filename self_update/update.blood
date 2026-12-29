@@ -14,20 +14,22 @@ pub struct Installed {
 }
 
 /// Downloads the asset into memory and has the `Verifier` check it.
-pub fn Plan.download(move plan: Plan) -> Verified needs { Fetch, Verifier } fails { Error } {
-    let data = download(plan.asset.url, plan.config.limits.download)?
+pub fn Plan.download(move plan: Plan) -> Verified needs { Fetch, Verifier }
+    fails { ConfigError, FetchError, ReleaseError, TrustError } {
+    let data = download(plan.asset, plan.config.limits.download)?
     Verifier.verify(plan.release, plan.asset, data)?
     Verified { plan: move plan, data: move data }
 }
 
 /// Replaces the installed version. The same as `stage` then `commit`.
-pub fn Verified.install(move v: Verified) -> Installed needs { std.sys.Fs } fails { Error } {
+pub fn Verified.install(move v: Verified) -> Installed needs { std.sys.Fs } fails { ReleaseError, InstallError } {
     let staged = v.stage()?
     Staged.commit(move staged)?
 }
 
 /// Checks, downloads, verifies and installs without asking. `.None` means nothing to do.
-pub fn update(config: Config) -> Option<Installed> needs { Fetch, Verifier, std.sys.Fs } fails { Error } {
+pub fn update(config: Config) -> Option<Installed> needs { Fetch, Verifier, std.sys.Fs }
+    fails { ConfigError, FetchError, ReleaseError, TrustError, InstallError } {
     let found = check(config)?
     let .Some(plan) = found.update else { return .None }
     .Some(plan.download()?.install()?)

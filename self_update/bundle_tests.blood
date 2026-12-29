@@ -59,7 +59,8 @@ test "a signed bundle can be inspected before it replaces the whole tree" {
     }
 }
 
-priv fn install_bundle(app: str, name: str, data: [u8], limit: std.NonZeroU64) needs { std.sys.Fs } fails { Error } {
+priv fn install_bundle(app: str, name: str, data: [u8], limit: std.NonZeroU64) needs { std.sys.Fs }
+    fails { ConfigError, ReleaseError, InstallError } {
     let config = test_config(org_repo(), "")
     config.destination = .Bundle { path: app.clone(), member: "Big.app" }
     config.limits.unpacked = limit
@@ -82,8 +83,14 @@ test "large entries survive chunked decoding" {
         let app = temp.join("Big.app")?
         install_bundle(app, "big.tgz", data, 4194304)?
         assert std.sys.Fs.read_text("$app/data")? == body
-        assert (try install_bundle(app, "big.tgz", data, 65536)) is .Err(.TooLarge { .. })
-        assert (try install_bundle(app, "big.tgz", data[0..data.len() - 9], 4194304)) is .Err(.BadArchive { .. })
+        assert try { let _ = install_bundle(app, "big.tgz", data, 65536)?; false } catch {
+            ReleaseError.TooLarge { .. } => true
+            _ => ?
+        }
+        assert try { let _ = install_bundle(app, "big.tgz", data[0..data.len() - 9], 4194304)?; false } catch {
+            ReleaseError.BadArchive { .. } => true
+            _ => ?
+        }
     }
 }
 
@@ -94,10 +101,31 @@ test "refuse links, escapes, empty bundles and leave nothing staged" {
         let app = temp.join("Big.app")?
         let good = bundle_file("Big.app/a", "x", 420)
         let link = (tar.Header { path: "Big.app/link", kind: .Symlink, link: "data" }, "")
-        assert (try install_bundle(app, "x.tgz", bundle_archive([good, link])?, 65536)) is .Err(.BadArchive { .. })
-        assert (try install_bundle(app, "x.tgz", bundle_archive([bundle_file("Other.app/data", "x", 420)])?, 65536)) is .Err(.MemberMissing { .. })
-        assert (try install_bundle(app, "x.tgz", bundle_archive([bundle_file("Big.app/a", "x", 420), bundle_file("Big.app/a", "y", 420)])?, 65536)) is .Err(.BadArchive { .. })
-        assert (try install_bundle(app, "x.zip", bundle_archive([bundle_file("Big.app/a", "x", 420)])?, 65536)) is .Err(.BadArchive { .. })
+        assert try { let _ = install_bundle(app, "x.tgz", bundle_archive([good, link])?, 65536)?; false } catch {
+            ReleaseError.BadArchive { .. } => true
+            _ => ?
+        }
+        assert try {
+            let _ = install_bundle(app, "x.tgz", bundle_archive([bundle_file("Other.app/data", "x", 420)])?, 65536)?
+            false
+        } catch {
+            ReleaseError.MemberMissing { .. } => true
+            _ => ?
+        }
+        assert try {
+            let _ = install_bundle(app, "x.tgz", bundle_archive([bundle_file("Big.app/a", "x", 420), bundle_file("Big.app/a", "y", 420)])?, 65536)?
+            false
+        } catch {
+            ReleaseError.BadArchive { .. } => true
+            _ => ?
+        }
+        assert try {
+            let _ = install_bundle(app, "x.zip", bundle_archive([bundle_file("Big.app/a", "x", 420)])?, 65536)?
+            false
+        } catch {
+            ReleaseError.BadArchive { .. } => true
+            _ => ?
+        }
         assert std.sys.Fs.list(temp.path())?.is_empty()
         assert !can_replace(.Bundle { path: "${temp.path()}/missing/Big.app" })
         assert !can_replace(.File { path: "relative" })

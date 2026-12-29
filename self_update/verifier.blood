@@ -3,14 +3,14 @@ namespace self_update
 /// Decides whether downloaded bytes can be trusted. There is no default: `main` has to pick a layer.
 /// A layer that declares `needs { Verifier }` stacks on another, so checks can be combined.
 pub service Verifier {
-    fn verify(release: Release, asset: Asset, data: [u8]) fails { Error }
+    fn verify(release: Release, asset: Asset, data: [u8]) fails { ConfigError, FetchError, ReleaseError, TrustError }
 }
 
 /// Requires a publisher signature from https://github.com/Kijewski/zipsign on a `.tar.gz`, made by
 /// any of `keys`. The asset's name must also carry the release's version, because the signature
 /// covers the name but not the release that lists it.
 pub layer Verifier.Zipsign(move keys: Vec<[u8; 32]>): Verifier {
-    fn verify(release: Release, asset: Asset, data: [u8]) fails { Error } {
+    fn verify(release: Release, asset: Asset, data: [u8]) fails { ConfigError, ReleaseError, TrustError } {
         if !names_version(asset.name, release.version) {
             fail .Untrusted { asset: asset.name.clone(), why: .Rejected("its name does not carry the version ${release.version}") }
         }
@@ -21,7 +21,7 @@ pub layer Verifier.Zipsign(move keys: Vec<[u8; 32]>): Verifier {
 /// Requires a plain Ed25519 signature: 64 raw bytes in an asset named like this one plus `suffix`,
 /// such as `.sig`. It covers the bytes only, so it can't tell an old signed file from a new release.
 pub layer Verifier.Ed25519(move key: [u8; 32], move suffix: str): Verifier needs { Fetch } {
-    fn verify(release: Release, asset: Asset, data: [u8]) fails { Error } {
+    fn verify(release: Release, asset: Asset, data: [u8]) fails { ConfigError, FetchError, ReleaseError, TrustError } {
         let signature = companion(release, asset, "${asset.name}$suffix")?
         if signature.len() != 64 { fail .Untrusted { asset: asset.name.clone(), why: .Unsupported } }
         if !(std.crypto.ed25519_verify_bytes(key, data, signature) is .Valid) {
@@ -32,12 +32,12 @@ pub layer Verifier.Ed25519(move key: [u8; 32], move suffix: str): Verifier needs
 
 /// Requires one known digest, `sha256:hex` or `sha512:hex`.
 pub layer Verifier.Pinned(move digest: str): Verifier {
-    fn verify(release: Release, asset: Asset, data: [u8]) fails { Error } { verify_checksum(asset.name, data, digest)? }
+    fn verify(release: Release, asset: Asset, data: [u8]) fails { TrustError } { verify_checksum(asset.name, data, digest)? }
 }
 
 /// Requires the digest in the release listing. It finds damaged downloads, not a hijacked server.
 pub layer Verifier.ListedDigest: Verifier {
-    fn verify(release: Release, asset: Asset, data: [u8]) fails { Error } {
+    fn verify(release: Release, asset: Asset, data: [u8]) fails { TrustError } {
         let .Some(digest) = asset.digest else { fail .Untrusted { asset: asset.name.clone(), why: .Missing } }
         verify_checksum(asset.name, data, digest)?
     }
@@ -46,7 +46,7 @@ pub layer Verifier.ListedDigest: Verifier {
 /// Requires a checksum file in the same release. `pattern` accepts `{{ asset }}` and
 /// `{{ version }}`. It finds damaged downloads, not a hijacked server.
 pub layer Verifier.SumsFile(move pattern: str): Verifier needs { Fetch } {
-    fn verify(release: Release, asset: Asset, data: [u8]) fails { Error } {
+    fn verify(release: Release, asset: Asset, data: [u8]) fails { ConfigError, FetchError, ReleaseError, TrustError } {
         let name = expand(pattern, [("asset", asset.name.clone()), ("version", release.version.clone())])?
         if name == asset.name { fail .InvalidConfig { field: "SumsFile", reason: "names the file being installed" } }
         let bytes = companion(release, asset, name)?
@@ -59,11 +59,12 @@ pub layer Verifier.SumsFile(move pattern: str): Verifier needs { Fetch } {
 
 /// Accepts everything.
 pub layer Verifier.Unverified: Verifier {
-    fn verify(release: Release, asset: Asset, data: [u8]) fails { Error } {}
+    fn verify(release: Release, asset: Asset, data: [u8]) {}
 }
 
 /// Downloads a small file that vouches for `asset`.
-priv fn companion(release: Release, asset: Asset, name: str) -> Vec<u8> needs { Fetch } fails { Error } {
-    for item in release.assets { if item.name == name { return download(item.url, 1_048_576)? } }
+priv fn companion(release: Release, asset: Asset, name: str) -> Vec<u8> needs { Fetch }
+    fails { ConfigError, FetchError, ReleaseError, TrustError } {
+    for item in release.assets { if item.name == name { return download(item, 1_048_576)? } }
     fail .Untrusted { asset: asset.name.clone(), why: .Missing }
 }

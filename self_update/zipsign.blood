@@ -13,7 +13,7 @@ priv const MAX_SIGNATURE_BLOCK: u64 = 65536
 /// Succeeds when any of `keys` signed this archive under exactly `filename`.
 /// Otherwise the archive is `Untrusted`: `.Missing` without a well-formed signature block, else
 /// `.Mismatch`.
-priv fn verify_zipsign_tar(data: [u8], filename: str, keys: Vec<[u8; 32]>) fails { Error } {
+priv fn verify_zipsign_tar(data: [u8], filename: str, keys: Vec<[u8; 32]>) fails { ConfigError, ReleaseError, TrustError } {
     if keys.is_empty() { fail .InvalidConfig { field: "keys", reason: "no verifying key" } }
     if filename.is_empty() || filename.len() > 255 { fail .UnsafeName(filename.clone()) }
     let tail: u64 = 16 + SIGNATURE_END.len
@@ -45,10 +45,10 @@ priv fn verify_zipsign_tar(data: [u8], filename: str, keys: Vec<[u8; 32]>) fails
     fail .Untrusted { asset: filename.clone(), why: .Mismatch }
 }
 
-priv fn unsigned(filename: str) -> Error { .Untrusted { asset: filename.clone(), why: .Missing } }
+priv fn unsigned(filename: str) -> TrustError { .Untrusted { asset: filename.clone(), why: .Missing } }
 
 /// Decodes the usual text form of a 32-byte verifying key.
-pub fn verifying_key(base64: str) -> [u8; 32] fails { Error } {
+pub fn verifying_key(base64: str) -> [u8; 32] fails { ConfigError } {
     let bytes = std.enc.base64_decode_vec(std.bytes.of_str(base64.trim()), .Standard) catch { std.Malformed { .. } => fail bad_key("not base64") }
     if bytes.len() != 32 { fail bad_key("not 32 bytes") }
     let key: [u8; 32] = [0; 32]
@@ -56,7 +56,7 @@ pub fn verifying_key(base64: str) -> [u8; 32] fails { Error } {
     key
 }
 
-priv fn bad_key(reason: str) -> Error { .InvalidConfig { field: "key", reason: reason.clone() } }
+priv fn bad_key(reason: str) -> ConfigError { .InvalidConfig { field: "key", reason: reason.clone() } }
 
 /// Whether a file name carries `version`, and not just as the tail of a longer number.
 /// A publisher signature covers the name but not the release that lists it. Without this check a

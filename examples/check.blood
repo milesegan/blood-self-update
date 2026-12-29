@@ -1,7 +1,7 @@
 namespace demo
 
 /// Read-only: lists a public project's releases. Downloads no assets and changes no files.
-pub fn main() fails { self_update.Error, std.sys.IoError } {
+pub fn main() fails { self_update.ConfigError, self_update.FetchError, self_update.ReleaseError, std.sys.IoError } {
     provide {
         std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
         self_update.Fetch.Anonymous
