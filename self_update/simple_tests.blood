@@ -1,0 +1,55 @@
+namespace self_update
+
+priv layer Throttled: Fetch {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { FetchError } {
+        fail .RateLimited { retry_after: .Some(42) }
+    }
+}
+
+test "single-error checks preserve retry details and the original message" {
+    provide { Throttled, Progress.Silent } {
+        let config = test_config(org_repo(), "/tmp/app")
+        let .Err(e) = try config.check() else { assert false; return }
+        let expected = FetchError.RateLimited { retry_after: .Some(42) }
+        assert e == Error.Fetch(expected.clone()) && "$e" == "$expected"
+    }
+}
+
+test "single-error updates preserve refusal causes and install only the selected plan" {
+    provide { std.sys.Host, Fake, Inspector.None, RecordEvents } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let config = test_config(org_repo(), path)
+        std.sys.write_text(path, "original")?
+        provide { Verifier.ListedDigest } {
+            assert (try config.update()) is .Err(.Trust(.Untrusted { why: .Missing, .. }))
+            assert std.sys.Fs.read_text(path)? == "original"
+        }
+        provide { Verifier.Unverified } {
+            let .Some(plan) = config.check()?.update else { assert false; return }
+            let _ = Recorded.take()
+            assert plan.install()?.version == "1.2.3"
+            assert !Recorded.take().contains(.Checking)
+            assert std.sys.Fs.read_text(path)? == "hello"
+            config.current_version = "1.2.3"
+            assert config.update()?.is_none()
+            config.current_version = "invalid"
+            assert (try config.check()) is .Err(.Config(.InvalidConfig { .. }))
+        }
+    }
+}
+
+test "single-error updates distinguish oversized downloads from a wrong destination kind" {
+    provide { std.sys.Host, Fake, Progress.Silent, Inspector.None, Verifier.Unverified } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("directory")?
+        std.sys.Fs.make_dir_all(dir)?
+        let config = test_config(org_repo(), dir)
+        assert (try config.update()) is .Err(.Install(.WrongKind { path, directory: false })) && path == dir
+        assert listing(temp.path())? == "directory"
+        config.limits = Limits { download: 1 }
+        assert (try config.update()) is .Err(.Release(.TooLarge { limit: 1, .. }))
+    }
+}

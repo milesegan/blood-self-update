@@ -1,0 +1,63 @@
+namespace self_update.terminal
+
+priv fn drop_refresh(move last: std.sync.Mutex<Option<u64>>) {
+    let _ = std.sync.Mutex.into_inner(move last)
+}
+
+/// A closed stderr must not stop installation.
+priv fn write_progress(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes_no_sigpipe(text) catch { std.sys.IoError { .. } => return }
+}
+
+priv fn interactive_stderr() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(2) }
+
+/// Print phases on stderr. Refresh the byte count at most ten times per second on a terminal.
+pub layer Terminal: self_update.Progress needs { std.sys.Stdio, std.sys.Clock } {
+    let tty: bool = interactive_stderr()
+    let last: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new<Option<u64>>(.None)
+    defer drop_refresh(move last)
+
+    fn wants_transfers() -> bool { tty }
+
+    fn report(event: self_update.Event) {
+        let line = match event {
+            .Checking => "Checking for updates"
+            .Available { version } => "Found version $version"
+            .NoUpdate { truncated } => if truncated { "No update found before the page limit" } else { "No update available" }
+            .Downloading { asset } => {
+                last.with { mut at => at = .None }
+                "Downloading $asset"
+            }
+            .Transfer { received, total } => {
+                if !tty { return }
+                let now = std.sys.Clock.now()
+                let refresh = last.with { mut at =>
+                    if at is .Some(t) && now >= t && now - t < 100_000_000 { return false }
+                    at = .Some(now)
+                    true
+                }
+                if refresh {
+                    let text = transfer_text(received, total)
+                    write_progress("\r\x1b[K$text\r")
+                }
+                return
+            }
+            .Downloaded { bytes } => "Downloaded $bytes bytes"
+            .Verifying => "Verifying download"
+            .Staging => "Staging update"
+            .Inspecting => "Inspecting staged update"
+            .Installing => "Installing update"
+            .Installed { version } => "Installed version $version"
+        }
+        if tty && event is .Downloaded { .. } { write_progress("\r\x1b[K$line\n") }
+        else { write_progress("$line\n") }
+    }
+}
+
+priv fn transfer_text(received: u64, total: Option<u64>) -> str {
+    if total is .Some(size) && size > 0 && received <= size {
+        let percent = if received == size { 100 } else { std.num.min(99, (received.to_f64() * 100.0 / size.to_f64()).to_u64()) }
+        return "$received / $size bytes ($percent%)"
+    }
+    "$received bytes"
+}

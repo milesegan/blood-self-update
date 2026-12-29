@@ -4,12 +4,9 @@ namespace demo.update
 priv const PUBLISHER: str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
 
 /// Replaces a single executable. Edit the names before you run it.
-pub fn main() fails {
-    self_update.ConfigError, self_update.FetchError, self_update.ReleaseError,
-    self_update.TrustError, self_update.InstallError
-} {
+pub fn main() fails { self_update.ConfigError, self_update.Error } {
     provide {
-        http.Client.Host, self_update.Progress.Terminal,
+        http.Client.Host, self_update.Progress.Silent,
         self_update.Fetch.Anonymous, self_update.Inspector.None,
         self_update.Verifier.Zipsign([self_update.verifying_key(PUBLISHER)?])
     } {
@@ -21,6 +18,6 @@ pub fn main() fails {
             destination: .File { path: "/opt/demo/bin/demo" }
             asset: .Named("demo-{{ version }}-{{ target }}.tar.gz")
         }
-        let _ = self_update.update(config)?
+        let _ = config.update()?
     }
 }

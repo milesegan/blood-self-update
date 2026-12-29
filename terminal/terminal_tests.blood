@@ -1,0 +1,75 @@
+namespace self_update.terminal
+
+test "terminal transfer displays percentages only when the total is usable" {
+    assert transfer_text(1, .Some(4)) == "1 / 4 bytes (25%)"
+    assert transfer_text(5, .Some(5)) == "5 / 5 bytes (100%)"
+    assert transfer_text(5, .None) == "5 bytes"
+    assert transfer_text(5, .Some(0)) == "5 bytes"
+    assert transfer_text(5, .Some(4)) == "5 bytes"
+}
+
+priv layer BrokenTerminal: std.sys.Stdio needs { std.sys.Stdio } {
+    fn is_tty(fd: i32) -> bool { fd == 2 }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "<stderr>")
+    }
+    ..
+}
+
+test "a terminal write failure cannot interrupt a download" {
+    provide { std.sys.SystemStdio, BrokenTerminal, std.sys.Clock.Fixed, Terminal,
+              http.Client.Stub(.empty()), self_update.Fetch.Anonymous } {
+        assert self_update.Progress.wants_transfers()
+        http.ClientStubCtrl.set_chunk_size(1)
+        http.ClientStubCtrl.on_get("/app", 200, "abc")
+        assert self_update.Fetch.get("https://host/app", .Binary, 3)?.data == std.bytes.of_str("abc")
+    }
+}
+
+priv service Captured {
+    fn text() -> str
+}
+
+priv fn drop_output(move output: std.sync.Mutex<str>) {
+    let _ = std.sync.Mutex.into_inner(move output)
+}
+
+priv layer CaptureProgress(move tty: bool): std.sys.Stdio, Captured {
+    let output: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
+    defer drop_output(move output)
+
+    fn is_tty(fd: i32) -> bool { tty && fd == 2 }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) {
+        let text = std.text.from_utf8_slice(bytes) ?? "invalid UTF-8"
+        output.with { mut log => log.push(text) }
+    }
+    fn text() -> str { output.with { mut log => log.clone() } }
+    fn read_in(mut into: std.bytes.Bytes) -> u64 { 0 }
+    fn write_out(bytes: [u8]) {}
+    fn write_err_bytes(bytes: [u8]) {}
+    fn eprintln(s: str) {}
+}
+
+test "terminal throttles redraws but always finishes the line" {
+    provide { CaptureProgress(true), std.sys.Clock.Test, Terminal } {
+        self_update.Progress.report(.Downloading("app"))
+        self_update.Progress.report(.Transfer { received: 1, total: .Some(4) })
+        self_update.Progress.report(.Transfer { received: 2, total: .Some(4) })
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 100_000_000 })
+        self_update.Progress.report(.Transfer { received: 3, total: .Some(4) })
+        self_update.Progress.report(.Downloaded(4))
+        let log = Captured.text()
+        assert log.contains("(25%)") && !log.contains("(50%)") && log.contains("(75%)")
+        assert log.ends_with("Downloaded 4 bytes\n")
+    }
+}
+
+test "redirected progress is plain text without per-read updates" {
+    provide { CaptureProgress(false), std.sys.Clock.Fixed, Terminal } {
+        assert !self_update.Progress.wants_transfers()
+        self_update.Progress.report(.Downloading("app"))
+        self_update.Progress.report(.Transfer { received: 1, total: .None })
+        self_update.Progress.report(.Downloaded(2))
+        assert Captured.text() == "Downloading app\nDownloaded 2 bytes\n"
+    }
+}

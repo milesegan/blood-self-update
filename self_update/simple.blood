@@ -1,0 +1,58 @@
+namespace self_update
+
+/// A single failure for callers that report all phases together. Keep the
+/// original cause so callers can still handle a specific refusal or retry.
+@derive(Eq)
+pub enum Error {
+    Config(ConfigError)
+    Fetch(FetchError)
+    Release(ReleaseError)
+    Trust(TrustError)
+    Install(InstallError)
+}
+
+impl Show for Error {
+    fn show(e: Error, mut s: str) {
+        match e {
+            .Config(cause) => s.push("$cause")
+            .Fetch(cause) => s.push("$cause")
+            .Release(cause) => s.push("$cause")
+            .Trust(cause) => s.push("$cause")
+            .Install(cause) => s.push("$cause")
+        }
+    }
+}
+
+/// Like check(config), with one error type for logging or returning a Result.
+pub fn Config.check(config: Config) -> Check needs { Fetch, Progress } fails { Error } {
+    check(config) catch {
+        ConfigError.InvalidConfig { field, reason } => fail .Config(.InvalidConfig { field, reason })
+        FetchError.Network { host, reason } => fail .Fetch(.Network { host, reason })
+        FetchError.HttpStatus { host, status } => fail .Fetch(.HttpStatus { host, status })
+        FetchError.RateLimited { retry_after } => fail .Fetch(.RateLimited { retry_after })
+        e => fail .Release(e)
+    }
+}
+
+/// Download, verify, inspect and install this exact plan without a second check.
+pub fn Plan.install(move plan: Plan) -> Installed needs { Fetch, Verifier, std.sys.Fs, Inspector, Progress } fails { Error } {
+    try { plan.download()?.install()? } catch {
+        ConfigError.InvalidConfig { field, reason } => fail .Config(.InvalidConfig { field, reason })
+        FetchError.Network { host, reason } => fail .Fetch(.Network { host, reason })
+        FetchError.HttpStatus { host, status } => fail .Fetch(.HttpStatus { host, status })
+        FetchError.RateLimited { retry_after } => fail .Fetch(.RateLimited { retry_after })
+        TrustError.Untrusted { asset, why } => fail .Trust(.Untrusted { asset, why })
+        InstallError.Io { step, cause } => fail .Install(.Io { step, cause })
+        InstallError.NoBackup { path } => fail .Install(.NoBackup { path })
+        InstallError.WrongKind { path, directory } => fail .Install(.WrongKind { path, directory })
+        e => fail .Release(e)
+    }
+}
+
+/// Like update(config), with one error type across all phases.
+pub fn Config.update(config: Config) -> Option<Installed>
+    needs { Fetch, Verifier, std.sys.Fs, Inspector, Progress } fails { Error } {
+    let found = config.check()?
+    let .Some(plan) = found.update else { return .None }
+    .Some(plan.install()?)
+}

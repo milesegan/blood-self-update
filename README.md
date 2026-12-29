@@ -24,7 +24,7 @@ Dep {
     name: "self_update"
     source: .Git {
         url: "https://github.com/milesegan/blood-self-update.git"
-        rev: "<commit>"
+        tag: "v0.3.0"
         path: "self_update"
     }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -33,7 +33,7 @@ Dep {
 Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 
-`rev` is a full commit hash. `restart` calls `execve`, which is why `allow_ffi` is needed. Copy
+`restart` calls `execve`, which is why `allow_ffi` is needed. Copy
 the `grants` from [workspace.blood](workspace.blood) into your own workspace, then run
 `blood pkg lock`. The optional `Inspector.Codesign` layer runs `/usr/bin/codesign` through
 `std.sys.Process`.
@@ -47,12 +47,9 @@ namespace demo.update
 priv const PUBLISHER: str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
 
 /// Replaces a single executable. Edit the names before you run it.
-pub fn main() fails {
-    self_update.ConfigError, self_update.FetchError, self_update.ReleaseError,
-    self_update.TrustError, self_update.InstallError
-} {
+pub fn main() fails { self_update.ConfigError, self_update.Error } {
     provide {
-        http.Client.Host, self_update.Progress.Terminal,
+        http.Client.Host, self_update.Progress.Silent,
         self_update.Fetch.Anonymous, self_update.Inspector.None,
         self_update.Verifier.Zipsign([self_update.verifying_key(PUBLISHER)?])
     } {
@@ -64,7 +61,7 @@ pub fn main() fails {
             destination: .File { path: "/opt/demo/bin/demo" }
             asset: .Named("demo-{{ version }}-{{ target }}.tar.gz")
         }
-        let _ = self_update.update(config)?
+        let _ = config.update()?
     }
 }
 ```
@@ -101,10 +98,7 @@ namespace demo.bundle
 /// nothing newer fits.
 pub fn update_app(executable: str) -> Option<self_update.Installed>
     needs { self_update.Fetch, self_update.Verifier, self_update.Progress, std.sys.Env, std.sys.Fs, std.sys.Process }
-    fails {
-        self_update.ConfigError, self_update.FetchError, self_update.ReleaseError,
-        self_update.TrustError, self_update.InstallError
-    } {
+    fails { self_update.ConfigError, self_update.Error } {
     let .Some(app) = self_update.enclosing_app(executable) else { return .None }
     let destination = self_update.Destination.Bundle { path: app, member: "Demo.app" }
     if !self_update.can_replace(destination) { return .None }
@@ -118,7 +112,7 @@ pub fn update_app(executable: str) -> Option<self_update.Installed>
     }
     let requirement = "identifier \"com.example.demo\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAMID\""
     provide { self_update.Inspector.Codesign(requirement) } {
-        self_update.update(config)?
+        config.update()?
     }
 }
 ```
@@ -214,7 +208,23 @@ the staged files and leaves the installation and its previous version alone.
 
 ## Download progress
 
-Provide `Progress.Terminal` for phase messages on stderr and a live byte count on a terminal.
+The core package needs no `.Stdio` grant. For terminal output, add the optional package
+at the same tag as `self_update` and provide `self_update.terminal.Terminal` in place of
+`self_update.Progress.Silent`. This replaces the former `Progress.Terminal` layer.
+
+```blood
+Dep {
+    name: "self_update.terminal"
+    source: .Git {
+        url: "https://github.com/milesegan/blood-self-update.git"
+        tag: "v0.3.0"
+        path: "terminal"
+    }
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}
+```
+
+The layer writes phase messages to stderr and a live byte count on a terminal.
 The display refreshes up to ten times a second and shows a percentage when the response
 has a usable `Content-Length`. Redirected stderr gets one line per phase. Use `Progress.Silent`
 to disable output. Both layers work with the same update code.
@@ -267,7 +277,25 @@ The method defaults to true. Return false for a phase-only observer.
   destinations are refused.
 - A failure leaves the installed version in place and removes what was staged.
 
-The five error enums replace `self_update.Error`. Each implements `Eq` and `Show`.
+### Handling failures
+
+Use `config.check()?`, `plan.install()?` or `config.update()?` for a single
+`self_update.Error`. The first two let the user approve a specific plan. Installing that
+plan downloads and verifies it without repeating discovery. The third runs the whole flow.
+Each method supports `try` to get a `Result`. The wrapper preserves the underlying
+error and its display text in `.Config`, `.Fetch`, `.Release`, `.Trust` or `.Install`.
+
+```blood
+let result = config.update() catch {
+    self_update.Error.Trust(_) => return 2
+    e => { std.sys.Stdio.eprintln("Update failed · $e"); return 1 }
+}
+```
+
+Setup calls such as `Platform.host()` still raise `ConfigError`. To propagate them
+through the same error type, use `Platform.host() catch { e => fail .Config(e) }`.
+
+The functions below expose narrower failure sets. Each error implements `Eq` and `Show`.
 Catch a specific variant and use `_ => ?` to propagate the other failures.
 
 ```blood

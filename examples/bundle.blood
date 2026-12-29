@@ -4,10 +4,7 @@ namespace demo.bundle
 /// nothing newer fits.
 pub fn update_app(executable: str) -> Option<self_update.Installed>
     needs { self_update.Fetch, self_update.Verifier, self_update.Progress, std.sys.Env, std.sys.Fs, std.sys.Process }
-    fails {
-        self_update.ConfigError, self_update.FetchError, self_update.ReleaseError,
-        self_update.TrustError, self_update.InstallError
-    } {
+    fails { self_update.ConfigError, self_update.Error } {
     let .Some(app) = self_update.enclosing_app(executable) else { return .None }
     let destination = self_update.Destination.Bundle { path: app, member: "Demo.app" }
     if !self_update.can_replace(destination) { return .None }
@@ -21,6 +18,6 @@ pub fn update_app(executable: str) -> Option<self_update.Installed>
     }
     let requirement = "identifier \"com.example.demo\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAMID\""
     provide { self_update.Inspector.Codesign(requirement) } {
-        self_update.update(config)?
+        config.update()?
     }
 }

@@ -108,32 +108,6 @@ test "update reports each phase once and stops on verifier refusal or no update"
     }
 }
 
-test "terminal transfer displays percentages only when the total is usable" {
-    assert transfer_text(1, .Some(4)) == "1 / 4 bytes (25%)"
-    assert transfer_text(5, .Some(5)) == "5 / 5 bytes (100%)"
-    assert transfer_text(5, .None) == "5 bytes"
-    assert transfer_text(5, .Some(0)) == "5 bytes"
-    assert transfer_text(5, .Some(4)) == "5 bytes"
-}
-
-priv layer BrokenTerminal: std.sys.Stdio needs { std.sys.Stdio } {
-    fn is_tty(fd: i32) -> bool { fd == 2 }
-    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
-        fail std.sys.io(.Denied, "<stderr>")
-    }
-    ..
-}
-
-test "a terminal write failure cannot interrupt a download" {
-    provide { std.sys.SystemStdio, BrokenTerminal, std.sys.Clock.Fixed, Progress.Terminal,
-              http.Client.Stub(.empty()), Fetch.Anonymous } {
-        assert Progress.wants_transfers()
-        http.ClientStubCtrl.set_chunk_size(1)
-        http.ClientStubCtrl.on_get("/app", 200, "abc")
-        assert download(asset("app"), 3)? == std.bytes.of_str("abc")
-    }
-}
-
 test "listing bytes stay out of progress and an ambiguous length is unknown" {
     provide { RecordEvents, std.sys.Clock.Fixed, http.Client.Stub(.empty()), Fetch.Bearer("https://host", "secret") } {
         http.ClientStubCtrl.on_get("/list", 200, "[]")
@@ -247,53 +221,5 @@ test "an empty final read confirms or retracts the advertised total" {
             ]
             assert Recorded.take() == expected
         }
-    }
-}
-
-priv service Captured {
-    fn text() -> str
-}
-
-priv fn drop_output(move output: std.sync.Mutex<str>) {
-    let _ = std.sync.Mutex.into_inner(move output)
-}
-
-priv layer CaptureProgress(move tty: bool): std.sys.Stdio, Captured {
-    let output: std.sync.Mutex<str> = std.sync.Mutex.new<str>("")
-    defer drop_output(move output)
-
-    fn is_tty(fd: i32) -> bool { tty && fd == 2 }
-    fn write_err_bytes_no_sigpipe(bytes: [u8]) {
-        let text = std.text.from_utf8_slice(bytes) ?? "invalid UTF-8"
-        output.with { mut log => log.push(text) }
-    }
-    fn text() -> str { output.with { mut log => log.clone() } }
-    fn read_in(mut into: std.bytes.Bytes) -> u64 { 0 }
-    fn write_out(bytes: [u8]) {}
-    fn write_err_bytes(bytes: [u8]) {}
-    fn eprintln(s: str) {}
-}
-
-test "terminal throttles redraws but always finishes the line" {
-    provide { CaptureProgress(true), std.sys.Clock.Test, Progress.Terminal } {
-        Progress.report(.Downloading("app"))
-        Progress.report(.Transfer { received: 1, total: .Some(4) })
-        Progress.report(.Transfer { received: 2, total: .Some(4) })
-        std.sys.Clock.TestControl.advance(std.time.Duration { ns: 100_000_000 })
-        Progress.report(.Transfer { received: 3, total: .Some(4) })
-        Progress.report(.Downloaded(4))
-        let log = Captured.text()
-        assert log.contains("(25%)") && !log.contains("(50%)") && log.contains("(75%)")
-        assert log.ends_with("Downloaded 4 bytes\n")
-    }
-}
-
-test "redirected progress is plain text without per-read updates" {
-    provide { CaptureProgress(false), std.sys.Clock.Fixed, Progress.Terminal } {
-        assert !Progress.wants_transfers()
-        Progress.report(.Downloading("app"))
-        Progress.report(.Transfer { received: 1, total: .None })
-        Progress.report(.Downloaded(2))
-        assert Captured.text() == "Downloading app\nDownloaded 2 bytes\n"
     }
 }
