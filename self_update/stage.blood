@@ -10,6 +10,7 @@ pub linear struct Staged {
     priv root: str
     priv destination: Destination
     priv keep_previous: bool
+    priv asset: str
     priv version: str
 }
 
@@ -60,7 +61,7 @@ priv fn unpack(plan: Plan, data: Vec<u8>) -> Staged needs { std.sys.Fs }
         }
     }
     Staged {
-        dir: dir, root: root, destination: move destination
+        dir: dir, root: root, destination: move destination, asset: asset
         keep_previous: plan.config.keep_previous, version: plan.release.version.clone()
     }
 }
@@ -82,12 +83,16 @@ priv fn file_mode(path: str, executable: bool) -> u32 needs { std.sys.Fs } fails
     if executable { mode | 64 } else { mode & 438 }
 }
 
-/// Moves the new version into place, keeping the old one if configured. A failure leaves the
-/// installed version as it was. If the old one can't be kept or put back either, the update stands
-/// and `previous` is `.None`. A running program keeps its open files.
-pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs } fails { InstallError } {
-    let Staged { dir, root, destination, keep_previous, version } = move s
+/// Runs the Inspector, then replaces the installation and optionally keeps the old version.
+/// A failure leaves the installed version as it was. If the old one can neither be kept nor
+/// restored, the update stands and `previous` is `.None`. A running program keeps its open files.
+pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs, Inspector } fails { TrustError, InstallError } {
+    let Staged { dir, root, destination, keep_previous, version, asset } = move s
     defer remove_quiet(dir)
+    Inspector.inspect(root, destination) catch {
+        std.sys.IoError { kind, path } => fail .Io { step: "inspect", cause: std.sys.IoError { kind: kind, path: path } }
+        why => fail .Untrusted { asset: asset, why: why }
+    }
     let path = destination.path()
     let is_dir = !(destination is .File { .. })
     let previous = try { swap(dir, root, path, is_dir, keep_previous)? } catch {
@@ -99,7 +104,7 @@ pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs } fails { I
 
 /// Removes the staged version and leaves the installed one alone.
 pub fn Staged.discard(move s: Staged) needs { std.sys.Fs } {
-    let Staged { dir, root: _, destination: _, keep_previous: _, version: _ } = move s
+    let Staged { dir, root: _, destination: _, keep_previous: _, version: _, asset: _ } = move s
     remove_quiet(dir)
 }
 

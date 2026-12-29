@@ -1,0 +1,35 @@
+namespace self_update
+
+/// Checks the unpacked version immediately before replacement. Treat both paths as read-only.
+/// Fail with Distrust to refuse it or IoError if the check could not run. There is no default.
+pub service Inspector {
+    fn inspect(path: str, destination: Destination) fails { Distrust, std.sys.IoError }
+}
+
+/// Rely on the download verifier and the built-in unpacking checks alone.
+pub layer Inspector.None: Inspector {
+    fn inspect(path: str, destination: Destination) {}
+}
+
+priv fn requirement_arg(requirement: str) -> str fails { ConfigError } {
+    if requirement.trim().is_empty() || !clean(requirement) {
+        fail .InvalidConfig { field: "codesign requirement", reason: "empty or has control characters" }
+    }
+    "-R=$requirement"
+}
+
+/// Requires the staged code to satisfy a macOS codesign requirement supplied by the caller.
+pub layer Inspector.Codesign(move requirement: str): Inspector needs { std.sys.Process } fails { ConfigError } {
+    let arg: str = requirement_arg(requirement)?
+
+    fn inspect(path: str, destination: Destination) fails { Distrust, std.sys.IoError } {
+        let command = std.sys.Command {
+            program: "/usr/bin/codesign"
+            args: ["--verify", "--deep", "--strict", arg.clone(), path.clone()]
+            cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 120_000_000_000
+        }
+        let result = std.sys.Process.run_status(command)?
+        if result.timed_out { fail std.sys.io(.TimedOut, command.program) }
+        if result.status != .Code(0) { fail .Rejected("codesign did not accept it") }
+    }
+}

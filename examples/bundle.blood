@@ -19,23 +19,8 @@ pub fn update_app(executable: str) -> Option<self_update.Installed>
         destination: move destination
         asset: .Named("Demo-{{ version }}.tar.gz")
     }
-    let .Some(plan) = self_update.check(config)?.update else { return .None }
-    let asset = plan.asset.name.clone()
-    let staged = plan.download()?.stage()?
-    if !signed_by_us(staged.path()) {
-        self_update.Staged.discard(move staged)
-        fail self_update.TrustError.Untrusted { asset: asset, why: .Rejected("codesign did not accept it") }
+    let requirement = "identifier \"com.example.demo\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAMID\""
+    provide { self_update.Inspector.Codesign(requirement) } {
+        self_update.update(config)?
     }
-    .Some(self_update.Staged.commit(move staged)?)
-}
-
-priv fn signed_by_us(app: str) -> bool needs { std.sys.Process } {
-    let team = "anchor apple generic and certificate leaf[subject.OU] = \"TEAMID\""
-    let command = std.sys.Command {
-        program: "/usr/bin/codesign"
-        args: ["--verify", "--deep", "--strict", "-R=$team", app.clone()]
-        cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 120_000_000_000
-    }
-    let result = std.sys.Process.run_status(command) catch { std.sys.IoError { .. } => return false }
-    result.status == .Code(0)
 }

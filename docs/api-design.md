@@ -26,7 +26,7 @@ let done = plan.download()?.install()?
 ```blood
 provide {
     std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
-    self_update.Fetch.Anonymous,
+    self_update.Fetch.Anonymous, self_update.Inspector.None,
     self_update.Verifier.Zipsign([self_update.verifying_key(PUBLIC_KEY)?])
 } { .. }
 ```
@@ -34,9 +34,9 @@ provide {
 ## Rules behind the design
 
 1. **Data is a value, open behaviour is a service.** Sources, platforms and destinations are
-   enums or structs, so they can come from a config file. Fetching and verification are
+   enums or structs, so they can come from a config file. Fetching, verification and inspection are
    services, so any package can supply its own.
-2. **Trust has no default.** Leaving out a `Verifier` is a compile error. Skipping
+2. **Trust has no default.** Downloads require a `Verifier` and commits require an `Inspector`. Skipping
    verification means writing `Verifier.Unverified` where a reviewer will see it.
 3. **Only verified bytes can be installed.** `Verified` has private fields, so only
    `Plan.download` can make one. `install` consumes it.
@@ -56,15 +56,15 @@ pub fn choose(config: Config, listing: Listing) -> Check fails { ConfigError, Re
 pub fn check(config: Config) -> Check needs { Fetch } fails { ConfigError, FetchError, ReleaseError }
 
 pub fn Plan.download(move plan: Plan) -> Verified needs { Fetch, Verifier } fails { ConfigError, FetchError, ReleaseError, TrustError }
-pub fn Verified.install(move v: Verified) -> Installed needs { std.sys.Fs } fails { ReleaseError, InstallError }
+pub fn Verified.install(move v: Verified) -> Installed needs { std.sys.Fs, Inspector } fails { ReleaseError, TrustError, InstallError }
 
 // `install` in two halves, to inspect the new version first.
 pub fn Verified.stage(move v: Verified) -> Staged needs { std.sys.Fs } fails { ReleaseError, InstallError }
 pub fn Staged.path(s: Staged) -> str
-pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs } fails { InstallError }
+pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs, Inspector } fails { TrustError, InstallError }
 pub fn Staged.discard(move s: Staged) needs { std.sys.Fs }
 
-pub fn update(config: Config) -> Option<Installed> needs { Fetch, Verifier, std.sys.Fs } fails { ConfigError, FetchError, ReleaseError, TrustError, InstallError }
+pub fn update(config: Config) -> Option<Installed> needs { Fetch, Verifier, std.sys.Fs, Inspector } fails { ConfigError, FetchError, ReleaseError, TrustError, InstallError }
 pub fn can_replace(destination: Destination) -> bool needs { std.sys.Fs }
 pub fn rollback(destination: Destination) needs { std.sys.Fs } fails { ConfigError, InstallError }
 
@@ -78,7 +78,7 @@ pub struct Installed { pub version: str, pub path: str, pub previous: Option<str
 build a `Listing`, and selection tests need no fake server.
 
 `install` unpacks and checks everything before it touches the destination. `Staged` is linear, so
-forgetting to commit or discard one is a compile error. Checks such as `codesign` go between.
+forgetting to commit or discard one is a compile error. Every commit runs the chosen inspector.
 
 ## Configuration
 
@@ -202,16 +202,32 @@ pub struct Response { pub data: Vec<u8>, pub final_url: str = "", pub next: Opti
 
 `Fetch` replaces `Http`, which is easily confused with the `http` package.
 
+## Staged inspection
+
+```blood
+pub service Inspector {
+    fn inspect(path: str, destination: Destination) fails { Distrust, std.sys.IoError }
+}
+```
+
+`Inspector.None` explicitly skips further checks. `Inspector.Codesign(requirement)` needs
+`std.sys.Process` and can fail with `ConfigError` during construction. Custom inspectors may
+stack by calling the inspector below them. They must leave the staged and installed files alone.
+
+The commit owns cleanup and knows the original asset name. It maps an inspector's `Distrust`
+to `TrustError.Untrusted` and an I/O failure to `InstallError.Io` with step `"inspect"`.
+
 ## Installing and rolling back
 
 1. Stage beside the destination in a directory owned by this package, not `std.test.TempDir`.
 2. Write and sync the new files.
-3. For a file, hard-link the current one to `.demo.previous`, then rename the new one into
+3. Inspect the staged path before touching the destination or backup.
+4. For a file with backups enabled, hard-link the current one inside staging, then rename the new one into
    place. For a directory, exchange the two, then move the old one to `.App.previous`. An
    older backup is replaced in one step, so there is always one.
-4. Sync the parent directory.
+5. Sync the parent directory.
 
-The destination is never missing during this. A failure in step 3 undoes the swap. If the undo
+The destination is never missing during this. A backup failure in step 4 triggers an attempt to undo the swap. If the undo
 fails too, the update stands and `previous` is `.None`, because the new version is verified and
 in place. Only one previous version is kept, and
 `keep_previous: false` keeps none.

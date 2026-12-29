@@ -6,8 +6,8 @@ priv fn verified(config: Config, name: str, data: [u8]) -> Verified fails { Conf
     Verified { plan: move plan, data: std.slice.to_vec(data) }
 }
 
-priv fn install(config: Config, body: str) -> Installed needs { std.sys.Fs }
-    fails { ConfigError, ReleaseError, InstallError } {
+priv fn install(config: Config, body: str) -> Installed needs { std.sys.Fs, Inspector }
+    fails { ConfigError, ReleaseError, TrustError, InstallError } {
     verified(config, "app", body)?.install()?
 }
 
@@ -25,7 +25,7 @@ priv fn set_mode(path: str, bits: u32) needs { std.sys.Fs } fails { std.sys.IoEr
 }
 
 test "a file is replaced, kept and rolled back once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = temp.join("app")?
@@ -47,7 +47,7 @@ test "a file is replaced, kept and rolled back once" {
 }
 
 test "without keep_previous nothing is left behind, not even an older version" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let config = test_config(org_repo(), temp.join("app")?)
@@ -60,7 +60,7 @@ test "without keep_previous nothing is left behind, not even an older version" {
 }
 
 test "a replaced file keeps its permissions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = temp.join("file")?
@@ -76,7 +76,7 @@ test "a replaced file keeps its permissions" {
 }
 
 test "a staged file can be inspected, then dropped" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = temp.join("app")?
@@ -92,7 +92,7 @@ test "a staged file can be inspected, then dropped" {
 }
 
 test "a directory is replaced by exactly the mapped files" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = temp.join("App")?
@@ -145,7 +145,7 @@ test "bad destinations are refused before anything is downloaded" {
 }
 
 test "refuse links and the wrong kind of destination" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let target = temp.join("target")?
@@ -187,7 +187,7 @@ priv layer NoLinks: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "a commit that fails part way puts everything back" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = temp.join("app")?
@@ -208,7 +208,7 @@ test "a commit that fails part way puts everything back" {
 }
 
 test "a directory commit that fails part way puts everything back" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = temp.join("App")?
@@ -236,7 +236,7 @@ priv fn zipped(body: str) -> Vec<u8> fails { zip.Error } {
 }
 
 test "the old version is copied where hard links are missing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = temp.join("app")?
@@ -249,7 +249,7 @@ test "the old version is copied where hard links are missing" {
 }
 
 test "file failures say what went wrong and where" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let message = try { let _ = install(test_config(org_repo(), temp.join("missing/app")?), "new")?; "unexpected success" } catch {
@@ -270,7 +270,7 @@ priv layer OneMove(move path: str): std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "an update that can't be undone stands, without a backup" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = temp.join("app")?
@@ -291,7 +291,7 @@ priv layer StrictUmask: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "a strict umask doesn't lock other users out" {
-    provide { std.sys.Host, StrictUmask } {
+    provide { std.sys.Host, StrictUmask, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let path = temp.join("app")?

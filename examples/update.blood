@@ -10,7 +10,7 @@ pub fn main() fails {
 } {
     provide {
         std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
-        self_update.Fetch.Anonymous,
+        self_update.Fetch.Anonymous, self_update.Inspector.None,
         self_update.Verifier.Zipsign([self_update.verifying_key(PUBLISHER)?])
     } {
         let config = self_update.Config {

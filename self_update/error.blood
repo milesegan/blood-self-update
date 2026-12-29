@@ -1,6 +1,6 @@
 namespace self_update
 
-/// Why downloaded bytes were refused.
+/// Why downloaded bytes or a staged installation were refused.
 @derive(Eq, Show)
 pub enum Distrust {
     /// Nothing to check the bytes against.
@@ -83,7 +83,7 @@ impl Show for ReleaseError {
     }
 }
 
-/// A verifier refused the downloaded bytes.
+/// A verifier or inspector refused the update.
 @derive(Eq)
 pub enum TrustError {
     Untrusted { asset: str, why: Distrust }

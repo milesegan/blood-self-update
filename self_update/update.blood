@@ -22,13 +22,14 @@ pub fn Plan.download(move plan: Plan) -> Verified needs { Fetch, Verifier }
 }
 
 /// Replaces the installed version. The same as `stage` then `commit`.
-pub fn Verified.install(move v: Verified) -> Installed needs { std.sys.Fs } fails { ReleaseError, InstallError } {
+pub fn Verified.install(move v: Verified) -> Installed needs { std.sys.Fs, Inspector }
+    fails { ReleaseError, TrustError, InstallError } {
     let staged = v.stage()?
     Staged.commit(move staged)?
 }
 
-/// Checks, downloads, verifies and installs without asking. `.None` means nothing to do.
-pub fn update(config: Config) -> Option<Installed> needs { Fetch, Verifier, std.sys.Fs }
+/// Checks, downloads, verifies, inspects and installs without asking. `.None` means nothing to do.
+pub fn update(config: Config) -> Option<Installed> needs { Fetch, Verifier, std.sys.Fs, Inspector }
     fails { ConfigError, FetchError, ReleaseError, TrustError, InstallError } {
     let found = check(config)?
     let .Some(plan) = found.update else { return .None }

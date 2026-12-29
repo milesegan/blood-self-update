@@ -35,7 +35,8 @@ Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random,
 
 `rev` is a full commit hash. `restart` calls `execve`, which is why `allow_ffi` is needed. Copy
 the `grants` from [workspace.blood](workspace.blood) into your own workspace, then run
-`blood pkg lock`. The package itself starts no other programs.
+`blood pkg lock`. The optional `Inspector.Codesign` layer runs `/usr/bin/codesign` through
+`std.sys.Process`.
 
 ## Replace an executable
 
@@ -52,7 +53,7 @@ pub fn main() fails {
 } {
     provide {
         std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()),
-        self_update.Fetch.Anonymous,
+        self_update.Fetch.Anonymous, self_update.Inspector.None,
         self_update.Verifier.Zipsign([self_update.verifying_key(PUBLISHER)?])
     } {
         let config = self_update.Config {
@@ -77,10 +78,11 @@ An update goes through these steps, and you can stop, ask or log between any of 
 |---|---|
 | `check(config)` | Lists releases and picks one. `.update` is a `Plan`, or `.None` |
 | `plan.download()` | Downloads into memory and runs the `Verifier`. Only this makes a `Verified` |
-| `verified.install()` | Unpacks beside the installed version, then swaps it in |
+| `verified.install()` | Unpacks beside the installed version, runs the `Inspector`, then swaps it in |
 
 `update(config)` does all three without stopping. Use `verified.stage()` instead of `install` to
-look at the unpacked version first, as in the next example.
+look at the unpacked version first. Consume the result with `Staged.discard(move staged)` or
+`Staged.commit(move staged)?`. Only committing runs the inspector.
 
 `current_version` is the version that is running, and `path` is an absolute path in an existing
 directory. `Platform.host()` assumes GNU on Linux, so set `libc: .Musl` for a musl build. The
@@ -92,7 +94,8 @@ POSIX exec, keeps the environment and prepends the program name. To limit how of
 ## Replace a macOS app
 
 Replacing only the executable inside an app breaks its code signature, so replace the bundle.
-`main` provides the same layers as above.
+Provide the same host, HTTP, fetch and verifier layers as above. This example supplies its
+own inspector. Replace `com.example.demo` and `TEAMID` with your bundle and team identifiers.
 
 ```blood
 namespace demo.bundle
@@ -116,25 +119,10 @@ pub fn update_app(executable: str) -> Option<self_update.Installed>
         destination: move destination
         asset: .Named("Demo-{{ version }}.tar.gz")
     }
-    let .Some(plan) = self_update.check(config)?.update else { return .None }
-    let asset = plan.asset.name.clone()
-    let staged = plan.download()?.stage()?
-    if !signed_by_us(staged.path()) {
-        self_update.Staged.discard(move staged)
-        fail self_update.TrustError.Untrusted { asset: asset, why: .Rejected("codesign did not accept it") }
+    let requirement = "identifier \"com.example.demo\" and anchor apple generic and certificate leaf[subject.OU] = \"TEAMID\""
+    provide { self_update.Inspector.Codesign(requirement) } {
+        self_update.update(config)?
     }
-    .Some(self_update.Staged.commit(move staged)?)
-}
-
-priv fn signed_by_us(app: str) -> bool needs { std.sys.Process } {
-    let team = "anchor apple generic and certificate leaf[subject.OU] = \"TEAMID\""
-    let command = std.sys.Command {
-        program: "/usr/bin/codesign"
-        args: ["--verify", "--deep", "--strict", "-R=$team", app.clone()]
-        cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 120_000_000_000
-    }
-    let result = std.sys.Process.run_status(command) catch { std.sys.IoError { .. } => return false }
-    result.status == .Code(0)
 }
 ```
 
@@ -205,6 +193,24 @@ There is no default. Leaving out a `Verifier` is a compile error.
 - To add your own check, write a layer that declares `needs { Verifier }`, calls the one below it
   and then fails with `Untrusted` if your check does.
 
+## Inspect before replacement
+
+Every commit requires an explicit `Inspector`, including commits through `install` or `update`.
+The `Verifier` still checks the downloaded bytes before unpacking.
+
+- `Inspector.None` skips additional checks on the staged files.
+- `Inspector.Codesign(requirement)` runs macOS code signature verification on the staged
+  path. A two-minute timeout raises an inspection I/O error with kind `TimedOut`.
+  A blank requirement or one containing control characters
+  fails with `ConfigError` when the layer is created.
+- To add your own check, implement `Inspector.inspect(path, destination)`. Read the candidate
+  at `path` and treat both the candidate and the destination as read-only. To combine checks,
+  declare `needs { Inspector }` and call `Inspector.inspect(path, destination)?` in your layer.
+
+A refusal (`Distrust`) becomes `TrustError.Untrusted` with the original asset name.
+A `std.sys.IoError` becomes `InstallError.Io` with step `"inspect"`. Either failure removes
+the staged files and leaves the installation and its previous version alone.
+
 ## Connect
 
 - `Fetch.Anonymous` sends no credentials. It connects directly over public IPv4 with HTTP/1.1 and
@@ -249,8 +255,10 @@ let found = self_update.check(config) catch {
 | `choose` | `ConfigError`, `ReleaseError` |
 | `Fetch.get`, `list`, `check` | `ConfigError`, `FetchError`, `ReleaseError` |
 | `Verifier.verify`, `plan.download` | `ConfigError`, `FetchError`, `ReleaseError`, `TrustError` |
-| `verified.stage`, `verified.install` | `ReleaseError`, `InstallError` |
-| `staged.commit` | `InstallError` |
+| `verified.stage` | `ReleaseError`, `InstallError` |
+| `Inspector.inspect` | `Distrust`, `std.sys.IoError` |
+| `Staged.commit` | `TrustError`, `InstallError` |
+| `verified.install` | `ReleaseError`, `TrustError`, `InstallError` |
 | `rollback` | `ConfigError`, `InstallError` |
 | `update` | All five |
 
@@ -277,7 +285,9 @@ blood lint
 blood run demo.main
 ```
 
-The tests are offline. `demo.main` lists a public project's GitHub releases without installing
+The tests are offline. On macOS a test uses `codesign` to ad hoc sign a temporary copy of the
+test executable and check matching and mismatched identifiers. No signing identity is needed.
+`demo.main` lists a public project's GitHub releases without installing
 anything. The examples above are [update.blood](examples/update.blood) and
 [bundle.blood](examples/bundle.blood). The library is in `self_update/`. [AGENTS.md](AGENTS.md)
 describes the layout and the rules that keep updates safe.

@@ -27,7 +27,7 @@ test "invalid native URL fails before connecting" {
 }
 
 test "update installs once verified and otherwise leaves the program alone" {
-    provide { std.sys.Host, Fake } {
+    provide { std.sys.Host, Fake, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let dest = temp.join("app")?

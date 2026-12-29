@@ -1,0 +1,134 @@
+namespace self_update
+
+priv layer RefuseNew: Inspector needs { std.sys.Fs } {
+    fn inspect(path: str, destination: Destination) fails { Distrust, std.sys.IoError } {
+        let installed = destination.path()
+        if path != installed && path.ends_with("/app") && std.sys.Fs.read(path)? == std.bytes.of_str("hello")
+            && std.sys.Fs.read(installed)? == std.bytes.of_str("old") {
+            fail .Rejected("saw staged version")
+        }
+        fail .Rejected("unexpected paths or contents")
+    }
+}
+
+priv layer AlsoInspect: Inspector needs { Inspector } {
+    fn inspect(path: str, destination: Destination) fails { Distrust, std.sys.IoError } {
+        Inspector.inspect(path, destination)?
+        fail .Rejected("inner inspector accepted")
+    }
+}
+
+test "update inspects before replacement and preserves the existing backup on refusal" {
+    provide { std.sys.Host, Fake, Verifier.Unverified, RefuseNew, AlsoInspect } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let backup = temp.join(".app.previous")?
+        std.sys.write_text(path, "old")?
+        std.sys.write_text(backup, "older")?
+        assert try { let _ = update(test_config(org_repo(), path))?; false } catch {
+            TrustError.Untrusted { asset: "app-x86_64-linux", why: .Rejected("saw staged version") } => true
+            _ => ?
+        }
+        assert std.sys.Fs.read_text(path)? == "old" && std.sys.Fs.read_text(backup)? == "older"
+        assert listing(temp.path())? == ".app.previous app"
+    }
+}
+
+priv layer CannotLaunch: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, cmd.program)
+    }
+    ..
+}
+
+test "direct commit cleans up after an inspection I/O failure" {
+    provide { std.sys.Host, CannotLaunch, Inspector.Codesign("anchor apple generic") } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = test_config(org_repo(), temp.join("app")?)
+        let staged = verified(config, "app", "new")?.stage()?
+        assert try { let _ = Staged.commit(move staged)?; false } catch {
+            InstallError.Io { step: "inspect", cause } => cause.path == "/usr/bin/codesign" && cause.kind == .Denied
+            _ => ?
+        }
+        assert listing(temp.path())?.is_empty()
+    }
+}
+
+priv layer FakeCodesign(move code: u8, move timeout: bool): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let expected: Vec<str> = ["--verify", "--deep", "--strict", "-R=anchor apple generic", "/stage/My App.app"]
+        if cmd.program != "/usr/bin/codesign" || cmd.args != expected || cmd.timeout_ns != 120_000_000_000 {
+            fail std.sys.io(.Denied, cmd.program)
+        }
+        std.sys.Output { status: .Code(code), stdout: "", stderr: "", timed_out: timeout }
+    }
+    ..
+}
+
+test "codesign checks the staged path and requires a successful exit" {
+    let destination = Destination.Bundle { path: "/Applications/My App.app" }
+    let path = "/stage/My App.app"
+    provide { std.sys.Host, FakeCodesign(0, false), Inspector.Codesign("anchor apple generic") } {
+        Inspector.inspect(path, destination)?
+    }
+    provide { std.sys.Host, FakeCodesign(1, false), Inspector.Codesign("anchor apple generic") } {
+        assert try { Inspector.inspect(path, destination)?; false } catch {
+            Distrust.Rejected("codesign did not accept it") => true
+            _ => ?
+        }
+    }
+    provide { std.sys.Host, FakeCodesign(0, true), Inspector.Codesign("anchor apple generic") } {
+        assert try { Inspector.inspect(path, destination)?; false } catch {
+            std.sys.IoError { kind: .TimedOut, path: "/usr/bin/codesign" } => true
+            _ => ?
+        }
+    }
+}
+
+test "codesign rejects invalid requirements before running an update" {
+    for invalid in [" ", "anchor\x00apple"] {
+        assert try {
+            provide { std.sys.Host, FakeCodesign(0, false), Inspector.Codesign(invalid.clone()) } {
+                Inspector.inspect("/stage/My App.app", .Bundle { path: "/Applications/My App.app" })?
+            }
+            false
+        } catch {
+            ConfigError.InvalidConfig { field: "codesign requirement", .. } => true
+            _ => ?
+        }
+    }
+}
+
+test "macOS codesign enforces the identifier on a staged executable" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        // Sign only a private copy of this test executable. No signing identity or network needed.
+        let fixture = temp.join("fixture")?
+        std.sys.Fs.write(fixture, std.sys.Fs.read(std.sys.Process.self_path()?)?)?
+        let sign = std.sys.command("/usr/bin/codesign")
+        sign.args = ["--force", "--sign", "-", "--timestamp=none", "--identifier", "test.inspector", fixture.clone()]
+        sign.timeout_ns = 30_000_000_000
+        let _ = std.sys.Process.run(sign)?
+        let bytes = std.sys.Fs.read(fixture)?
+        let path = temp.join("my app")?
+        std.sys.write_text(path, "old")?
+        let config = test_config(org_repo(), path)
+        provide { Inspector.Codesign("identifier \"test.other\"") } {
+            assert try { let _ = verified(config, "app", bytes)?.install()?; false } catch {
+                TrustError.Untrusted { asset: "app", why: .Rejected { .. } } => true
+                _ => ?
+            }
+            assert std.sys.Fs.read_text(path)? == "old"
+            assert listing(temp.path())? == "fixture my app"
+        }
+        provide { Inspector.Codesign("identifier \"test.inspector\"") } {
+            let done = verified(config, "app", bytes)?.install()?
+            assert std.sys.Fs.read(done.path)? == bytes
+            assert std.sys.Fs.read_text(temp.join(".my app.previous")?)? == "old"
+        }
+    }
+}
