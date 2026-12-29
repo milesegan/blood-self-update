@@ -1,7 +1,14 @@
 Package {
     name: "self_update"
     version: "0.3.0"
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["su_running_bundle", "su_installed_bundle", "su_signed_bundle"]
+        macos: Link {
+            c_sources: ["mac.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["Foundation", "Security"]
+        }
+    }
     deps: [
         Dep { name: "semver", source: .Blood }
         Dep { name: "xml", source: .Blood }

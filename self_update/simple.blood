@@ -36,11 +36,22 @@ pub fn Config.check(config: Config) -> Check needs { Fetch, Progress } fails { E
 
 /// Download, verify, inspect and install this exact plan without a second check.
 pub fn Plan.install(move plan: Plan) -> Installed needs { Fetch, Verifier, std.sys.Fs, Inspector, Progress } fails { Error } {
-    try { plan.download()?.install()? } catch {
+    install_checked(download_checked(move plan)?)?
+}
+
+priv fn download_checked(move plan: Plan) -> Verified needs { Fetch, Verifier, Progress } fails { Error } {
+    plan.download() catch {
         ConfigError.InvalidConfig { field, reason } => fail .Config(.InvalidConfig { field, reason })
         FetchError.Network { host, reason } => fail .Fetch(.Network { host, reason })
         FetchError.HttpStatus { host, status } => fail .Fetch(.HttpStatus { host, status })
         FetchError.RateLimited { retry_after } => fail .Fetch(.RateLimited { retry_after })
+        TrustError.Untrusted { asset, why } => fail .Trust(.Untrusted { asset, why })
+        e => fail .Release(e)
+    }
+}
+
+priv fn install_checked(move verified: Verified) -> Installed needs { std.sys.Fs, Inspector, Progress } fails { Error } {
+    verified.install() catch {
         TrustError.Untrusted { asset, why } => fail .Trust(.Untrusted { asset, why })
         InstallError.Io { step, cause } => fail .Install(.Io { step, cause })
         InstallError.NoBackup { path } => fail .Install(.NoBackup { path })

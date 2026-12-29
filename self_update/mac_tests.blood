@@ -1,0 +1,59 @@
+namespace self_update
+
+test "bundle feeds require a valid HTTPS origin without credentials" {
+    assert valid_feed("https://updates.example.org/feed.json?channel=stable")
+    for url in ["", "http://example.org", "https:///bad", "https://user:pass@example.org", "https://@example.org",
+        "https://bad host/feed", "https://example.org:bad/", "https://example.org\\x", "https://example.org\n"] {
+        assert !valid_feed(url)
+    }
+}
+
+test "minimum system versions compare numerically and reject malformed components" {
+    for version in ["", "14", "14.2", "14.10", "14.10.1", "13.99"] { assert supports_os(version, 14, 10, 1) }
+    for version in ["15", "14.11", "14.10.2", "1.x", "14..1", "1.2.3.4"] { assert !supports_os(version, 14, 10, 1) }
+}
+
+test "a signed candidate must match the running app, approved release and unchanged destination" {
+    let app = MacBundle { path: "/Test.app", identifier: "org.test", version: "1", build: "1", feed: "" }
+    let disk = InstalledBundle { identifier: "org.test", version: "1" }
+    let next = SignedBundle { identifier: "org.test", version: "2", architecture: true, minimum: "14", major: 14, minor: 0, patch: 0 }
+    assert compatible(app, disk, next, "2")
+    assert !compatible(app, disk, next, "3")
+    next.identifier = "org.other"
+    assert !compatible(app, disk, next, "2")
+    next.identifier = "org.test"
+    next.architecture = false
+    assert !compatible(app, disk, next, "2")
+    next.architecture = true
+    next.minimum = "15"
+    assert !compatible(app, disk, next, "2")
+    next.minimum = ""
+    disk.version = "2"
+    assert !compatible(app, disk, next, "2")
+    disk.version = "1"
+    disk.identifier = "org.other"
+    assert !compatible(app, disk, next, "2")
+}
+
+test "a competing updater cannot take the lock until the first closes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("Example.app")?
+        std.sys.Fs.make_dir_all(path)?
+        let file = temp.join("file")?
+        std.sys.write_text(file, "regular file")?
+        if (try lock_bundle(file)) is .Ok(unexpected) {
+            std.sys.Fs.close_quiet(move unexpected)
+            assert false
+        }
+        let first = lock_bundle(path)?
+        if (try lock_bundle(path)) is .Ok(second) {
+            std.sys.Fs.close_quiet(move second)
+            assert false
+        }
+        std.sys.Fs.close_quiet(move first)
+        let again = lock_bundle(path)?
+        std.sys.Fs.close_quiet(move again)
+    }
+}

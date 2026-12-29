@@ -85,6 +85,28 @@ POSIX exec, keeps the environment and prepends the program name. To limit how of
 `CheckInterval` keeps a timestamp in a file you choose: call `should_check` before checking and
 `record_check` after a successful check.
 
+## Update the running Developer ID app
+
+The macOS integration requires a revision containing `MacNative`
+(the v0.3.0 tag predates it). On macOS the package links Foundation and Security.
+Other platforms can continue using the portable API. No new capabilities are required.
+
+Provide `self_update.MacNative` at the application entry point. Read
+`self_update.MacBundle.running("MyUpdateFeedURL")` with the name of your
+Info.plist field. The returned bundle contains the path, identifier, version,
+build and feed. An empty feed disables discovery for unbundled executables,
+missing versions and invalid or non-HTTPS URLs.
+
+Use that path for `Destination.Bundle` and the running version for
+`Config.current_version`. After selecting a release, call `plan.install_macos()?`
+with the usual fetch, verifier, filesystem and progress providers. It verifies
+the download, takes a nonblocking directory lock and keeps it through staging,
+inspection, exchange and backup. Inspection requires the running app's Developer
+ID team and identifier, validates nested code and all architectures, checks
+the selected version and host compatibility, and rereads the installed bundle
+to reject a stale replacement. It supplies its own inspector. For a custom
+requirement, use the general bundle API below.
+
 ## Replace a macOS app
 
 Replacing only the executable inside an app breaks its code signature, so replace the bundle.
