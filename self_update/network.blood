@@ -340,7 +340,7 @@ priv fn TransferState.opened(reply: http.OpenedResponse, limit: u64) -> Transfer
     if http.is_redirect(reply.status) { .Waiting } else { .Failed }
 }
 
-priv fn TransferState.read(mut state: TransferState, bytes: u64, done: bool) -> Option<Event> {
+priv fn track_read(mut state: TransferState, bytes: u64, done: bool) -> Option<Event> {
     let .Receiving { limit, received, total } = state else { return .None }
     // The HTTP client may probe one byte beyond the limit before refusing the body.
     if bytes > limit - received {
@@ -379,7 +379,7 @@ priv layer MeasureDownload: http.Client needs { http.Client, Progress } {
         let chunk = http.Client.read_body(mut handle, max_bytes)?
         let n = chunk.data.len()
         let done = chunk.done
-        let event = state.with { mut s => s.read(n, done) }
+        let event = state.with { mut s => track_read(mut s, n, done) }
         if event is .Some(e) { Progress.report(e) }
         chunk
     }

@@ -23,19 +23,23 @@ priv fn checksum_from_sums(sums: str, filename: str) -> str fails { TrustError }
     let single = sums.trim()
     if !single.is_empty() && std.enc.is_lower_hex(std.text.ascii_lower_str(single)) { return tagged(filename, single)? }
     for line in sums.lines() {
-        let s = line.trim().replace("\t", " ")
+        // A GNU filename extends to the end of the line, including trailing spaces.
+        let s = std.text.trim_start(line)
         if s.is_empty() || s.starts_with("#") { continue }
-        let i = s.find(" ") catch { NotFound {} => continue }
-        let open = s.find(" (") ?? s.len()
-        if open == i && !std.enc.is_lower_hex(std.text.ascii_lower_str(s[0..open].clone())) {
-            let marker = s.rfind(") = ") ?? 0
-            if marker >= open + 2 {
-                let names = s[open + 2..marker].clone().replace("\\", "/").split("/")
-                if names[names.len() - 1] == filename { return tagged(filename, s[marker + 4..s.len()].trim())? }
-                continue
-            }
+        // Treat spaces and tabs as field separators without changing the filename.
+        let i = std.num.min<u64>(s.find(" ") ?? s.len(), s.find("\t") ?? s.len())
+        if i == s.len() { continue }
+        let rest = std.text.trim_start(s[i..s.len()])
+        if rest.starts_with("(") && !std.enc.is_lower_hex(std.text.ascii_lower_str(s[0..i].clone())) {
+            // BSD filenames may themselves contain ") = ".
+            let end = rest.rfind(")") catch { NotFound {} => continue }
+            let tail = rest[end + 1..rest.len()].trim()
+            if !tail.starts_with("=") { continue }
+            let names = rest[1..end].clone().replace("\\", "/").split("/")
+            if names[names.len() - 1] == filename { return tagged(filename, tail[1..tail.len()].trim())? }
+            continue
         }
-        let path = s[i..s.len()].trim().replace("\\", "/")
+        let path = rest.replace("\\", "/")
         let start: u64 = if path.starts_with("*") { 1 } else { 0 }
         let parts = path[start..path.len()].clone().split("/")
         let leaf = parts[parts.len() - 1]

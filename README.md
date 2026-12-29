@@ -155,7 +155,8 @@ Servers and buckets omit the trailing slash. Forges accept a `tag_prefix` for mo
 
 - `upgrade` is `.Compatible` by default, which never crosses a major version, or a minor version
   below 1.0. `.Major` takes the newest release. `.Exact` takes one version, including a downgrade.
-- Prereleases are ignored unless you set `prereleases: true`.
+- Automatic upgrades ignore changes to build metadata alone and skip prereleases unless
+  you set `prereleases: true`. `.Exact` can select a specific build or prerelease.
 - `check` also reports newer releases that it passed over in `skipped`, with the reason. A release
   with no file for this platform is skipped, and the next one is tried.
 - At most `limits.pages` pages are read. `truncated` means the limit was reached and more
@@ -168,7 +169,8 @@ Name the asset when you can: `asset: .Named("demo-{{ version }}-{{ target }}.tar
 accept `{{ name }}`, `{{ version }}` and `{{ target }}`. The default, `.Auto`, looks for the target
 triple and then for the OS and architecture under their usual aliases. It ignores checksums,
 signatures and packages such as `.deb` and `.dmg`, and fails with `AssetAmbiguous` instead of
-guessing between two files. macOS files marked only `universal` need `.Named`.
+guessing between two files. `.Named` also fails with `AssetAmbiguous` if the name occurs
+more than once in the release. macOS files marked only `universal` need `.Named`.
 
 ## Choose what to trust
 
@@ -259,7 +261,8 @@ The method defaults to true. Return false for a phase-only observer.
 - `.File` reads plain files, gzip, XZ, TAR, TGZ, TXZ and ZIP. Its `member` is the exact path in the
   archive, `{{ name }}` by default, and is ignored for plain files.
 - `.Tree` replaces a **whole directory** with the files you list. Files you don't list disappear.
-  Each archive member and each destination path can occur only once.
+  Each archive member and each destination path can occur only once. A mapped file
+  cannot also be a parent directory of another mapped file.
 - `.Tree` and `.Bundle` need a filesystem that can exchange two directories. Symlinked
   destinations are refused.
 - A failure leaves the installed version in place and removes what was staged.

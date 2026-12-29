@@ -33,7 +33,7 @@ priv fn has_word(lower: str, word: str, digits_after: bool) -> bool {
 priv fn names_platform(lower: str, p: Platform) -> bool {
     let os = match p.os {
         .MacOs => has_word(lower, "darwin", true) || has_word(lower, "macos", true)
-        .Linux => has_word(lower, "linux", true) && !has_word(lower, "android", true)
+        .Linux => has_word(lower, "linux", true)
         .Windows => has_word(lower, "windows", true)
         .Wasm => false
     }
@@ -61,13 +61,17 @@ priv fn platform_assets(release: Release, p: Platform) -> Vec<Asset> {
     for a in release.assets {
         let lower = std.text.ascii_lower_str(a.name)
         if !installable(lower) { continue }
+        // An exact triple improves rank only among eligible files.
+        let rank = if p.os is .Linux {
+            if has_word(lower, "android", true) { continue }
+            libc_rank(lower, p.libc)
+        } else { Option<u64>.Some(0) }
+        let .Some(i) = rank else { continue }
         if has_word(lower, triple, false) {
             exact.push(a.clone())
-            continue
+        } else if names_platform(lower, p) {
+            ranked[i].push(a.clone())
         }
-        if !names_platform(lower, p) { continue }
-        let rank = if p.os is .Linux { libc_rank(lower, p.libc) } else { Option<u64>.Some(0) }
-        if rank is .Some(i) { ranked[i].push(a.clone()) }
     }
     if !exact.is_empty() { return exact }
     if !ranked[0].is_empty() { ranked[0].clone() } else { ranked[1].clone() }
@@ -85,10 +89,7 @@ priv fn match_asset(config: Config, release: Release) -> Option<Asset> fails { C
         .Named { pattern } => {
             let name = expand(pattern, variables(config, release))?
             for a in release.assets {
-                if a.name == name {
-                    found.push(a.clone())
-                    break
-                }
+                if a.name == name { found.push(a.clone()) }
             }
         }
     }

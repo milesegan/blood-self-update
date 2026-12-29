@@ -1,0 +1,292 @@
+namespace self_update
+
+priv fn shuffle<T>(mut items: Vec<T>, mut t: std.Tape) {
+    for i in 1..items.len() { items.swap(i, t.pick(i + 1)) }
+}
+
+test "property release policy and skipped versions survive permutations" (seed: u64, mut t: std.Tape) {
+    let config = test_config(org_repo(), "/opt/app")
+    let major = t.pick(4)
+    let minor = t.pick(20)
+    let patch = t.pick(20)
+    config.current_version = "$major.$minor.$patch"
+    let fix = "$major.$minor.${patch + 1}"
+    let feature = "$major.${minor + 1}.0"
+    let breaking = "${major + 1}.0.0"
+    let preview = "${major + 1}.1.0-beta.${t.pick(30)}"
+    let releases: Vec<Release> = [
+        release(config.current_version), release(fix), release(feature), release(breaking), release(preview),
+        Release { version: "${major + 2}.0.0" }, release("invalid")
+    ]
+    config.prereleases = t.pick(2) == 1
+    let upgrade_major = t.pick(2) == 1
+    if upgrade_major { config.upgrade = .Major }
+    let expected = if upgrade_major { if config.prereleases { preview } else { breaking } }
+        else if major == 0 { fix } else { feature }
+    let ordered = chosen(releases, config)?
+    shuffle(mut releases, mut t)
+    assert chosen(releases, config)? == ordered
+    let found = choose(config, Listing { releases: releases })?
+    assert found.update is .Some(plan) && plan.release.version == expected
+}
+
+test "property build metadata alone never makes a newer release" (seed: u64, mut t: std.Tape) {
+    let config = test_config(org_repo(), "/opt/app")
+    let version = "${t.pick(4)}.${t.pick(20)}.${t.pick(100)}"
+    config.current_version = version.clone()
+    let build = "$version+build.${t.pick(100)}"
+    for policy in [Upgrade.Compatible, Upgrade.Major] {
+        config.upgrade = policy.clone()
+        assert chosen([release(build)], config)? == "none"
+    }
+    config.upgrade = .Exact(build.clone())
+    assert chosen([release(build)], config)? == build
+}
+
+test "property exact selection finds an available platform in either release order" (seed: u64, mut t: std.Tape) {
+    let config = test_config(org_repo(), "/opt/app")
+    let wanted = "2.0.${t.pick(100)}"
+    config.upgrade = .Exact("v$wanted")
+    let releases: Vec<Release> = [release(wanted), Release { version: wanted.clone(), assets: [asset("app-macos-arm64")] }]
+    shuffle(mut releases, mut t)
+    assert chosen(releases, config)? == wanted
+}
+
+test "property exact target wins independently of asset order and excludes sidecars" (seed: u64, mut t: std.Tape) {
+    let config = test_config(org_repo(), "/opt/app")
+    config.platform.os = [std.os.Os.Linux, std.os.Os.MacOs, std.os.Os.Windows][t.pick(3)]
+    if t.pick(2) == 1 { config.platform.arch = .Aarch64 }
+    if t.pick(2) == 1 { config.platform.libc = .Musl }
+    let arch = if config.platform.arch == .Aarch64 { "arm64" } else { "amd64" }
+    let os = match config.platform.os { .Linux => "Linux", .MacOs => "macOS14", .Windows => "Windows", .Wasm => "wasm" }
+    let winner = "tool-${config.platform.triple()}.tar.gz"
+    let assets: Vec<Asset> = [asset(winner), asset("tool-$os-$arch"), asset("$winner.sig"), asset("$winner.sha256")]
+    shuffle(mut assets, mut t)
+    let r = Release { version: "2.0.0", assets: assets }
+    assert match_asset(config, r)? is .Some(a) && a.name == winner
+}
+
+test "property tied assets are ambiguous even when selected by name" (seed: u64, mut t: std.Tape) {
+    let config = test_config(org_repo(), "/opt/app")
+    let name = "app-${LINUX.triple()}-${t.pick(100)}"
+    let assets: Vec<Asset> = [asset(name), asset("$name.sig"), Asset { name: name.clone(), url: "https://other/app" }]
+    for selection in [AssetName.Auto, AssetName.Named(name)] {
+        config.asset = selection.clone()
+        shuffle(mut assets, mut t)
+        let r = Release { version: "2.0.0", assets: assets.clone() }
+        assert try { let _ = match_asset(config, r)?; false } catch {
+            ReleaseError.AssetAmbiguous { names, .. } => names.len() == 2
+            _ => ?
+        }
+    }
+}
+
+test "property a target triple cannot override Linux exclusions" (seed: u64, mut t: std.Tape) {
+    let p = Platform { os: .Linux, arch: if t.pick(2) == 0 { .Aarch64 } else { .X86_64 }, libc: .Musl }
+    for marker in ["android", "ANDROID${t.pick(50)}", "gnu"] {
+        assert matched("tool-${p.triple()}-$marker.zip", p) == ""
+        assert matched("$marker-${p.triple()}", p) == ""
+    }
+}
+
+priv fn safe_parts(mut t: std.Tape) -> Vec<str> {
+    let words = ["bin", ".hidden", "a..b", "my app", "日本語", "x-1.2.3", "é"]
+    [words[t.pick(words.len())].clone() for _ in 0..(1 + t.pick(6))]
+}
+
+test "property archive paths stay rooted and reject unsafe components anywhere" (seed: u64, mut t: std.Tape) {
+    let parts = safe_parts(mut t)
+    let path = std.text.join(parts, "/")
+    assert safe_member(path)
+    assert std.path.normalize(std.path.join("/stage", path)) == "/stage/$path"
+    let index = t.pick(parts.len())
+    let pattern = parts.clone()
+    pattern[index] = "{{ name }}"
+    let template = std.text.join(pattern, "/")
+    assert member_path(template, [("name", parts[index].clone())])? == path
+    // A variable represents one component even when both sides of a slash are safe.
+    assert try { let _ = member_path(template, [("name", "a/b")])?; false } catch {
+        ReleaseError.UnsafeName { .. } => true
+        _ => ?
+    }
+    for bad in ["", ".", "..", "C:drive", "a\\b", "a\x00b", "a\nb", "a\x7fb"] {
+        parts[index] = bad.clone()
+        assert !safe_member(std.text.join(parts, "/"))
+        assert try { let _ = member_path(template, [("name", bad.clone())])?; false } catch {
+            ReleaseError.UnsafeName { .. } => true
+            _ => ?
+        }
+    }
+}
+
+test "property mapped files cannot also be parent directories" (seed: u64, mut t: std.Tape) {
+    let parent = std.text.join(safe_parts(mut t), "/")
+    let child = std.text.join(safe_parts(mut t), "/")
+    let files: Vec<Mapping> = [Mapping { member: "a", path: parent.clone() }, Mapping { member: "b", path: "$parent/$child" }]
+    shuffle(mut files, mut t)
+    assert (try check_mappings(files)) is .Err(.InvalidConfig { field: "destination", .. })
+    // A shared string prefix alone does not make one path an ancestor.
+    check_mappings([Mapping { member: "a", path: parent.clone() }, Mapping { member: "b", path: "$parent-bin/$child" }])?
+}
+
+test "property bundle contents and modes survive different chunk boundaries" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let body = std.text.join(safe_parts(mut t), "-")
+        let data = bundle_archive([
+            bundle_file("Other.app/skip", "ignored", 493)
+            bundle_file("Demo.app/bin/tool", body, 493)
+            bundle_file("Demo.app/info", "info", 420)
+            bundle_file("Demo.app/empty", "", 420)
+        ])?
+        let .Some(chunk) = std.NonZeroU64.check(1 + t.pick(data.len() - 1)) else { assert false; return }
+        for size in [chunk, BUNDLE_CHUNK] {
+            let n: u64 = size
+            let root = temp.join("app-$n")?
+            std.sys.Fs.make_dir_all(root)?
+            unpack_bundle("demo.tgz", root, data, "Demo.app", 65536, size)?
+            assert listing(root)? == "bin empty info"
+            assert std.sys.Fs.read_text("$root/bin/tool")? == body && mode("$root/bin/tool")? == 493
+            assert std.sys.Fs.read_text("$root/info")? == "info" && mode("$root/info")? == 420
+            assert std.sys.Fs.read("$root/empty")?.is_empty() && mode("$root/empty")? == 420
+        }
+    }
+}
+
+test "property checksum formats and whitespace preserve the selected filename" (seed: u64, mut t: std.Tape) {
+    let name = std.text.join(safe_parts(mut t), "-")
+    let wide = t.pick(2) == 1
+    let algorithm = if wide { "SHA512" } else { "SHA256" }
+    let hex = if wide { std.enc.hex_str(std.crypto.sha512(name)) } else { std.enc.hex_32(std.crypto.sha256(name)) }
+    let expected = "${std.text.ascii_lower_str(algorithm)}:$hex"
+    let gap = [" ", "  ", "\t", " \t "][t.pick(4)]
+    let newline = if t.pick(2) == 0 { "\n" } else { "\r\n" }
+    let other = "$hex  dist/$name.sig$newline$hex  dist/*$name"
+    assert (try checksum_from_sums(other, name)) is .Err(.Untrusted { why: .Missing, .. })
+    assert (try checksum_from_sums("$hex  other\t$name", "other $name")) is .Err(.Untrusted { why: .Missing, .. })
+    let spaced = "$hex  dist/$name $newline"
+    assert (try checksum_from_sums(spaced, name)) is .Err(.Untrusted { why: .Missing, .. })
+    assert checksum_from_sums(spaced, "$name ")? == expected
+    for line in ["$hex${gap}dist/$name", "$hex$gap*dist/$name", "$algorithm$gap(dist/$name)$gap=$gap$hex"] {
+        assert checksum_from_sums("$other$newline$line$newline", name)? == expected
+    }
+}
+
+test "property relative assets resolve consistently and page links stay on origin" (seed: u64, mut t: std.Tape) {
+    let host = "node${t.pick(500)}.example"
+    let base = "https://$host"
+    let source = feed(.Github { owner: "a", repo: "b", api: base.clone() })
+    let path = "dist/${t.pick(20)}"
+    let current = "$base/$path/list?old=1"
+    let file = "app-${t.pick(100)}?token=a%2Fb&next=https://cdn.example/a"
+    let expected = "$base/$path/$file"
+    for link in [file.clone(), "./$file", "sub/../$file", "/$path/$file", "//$host/$path/$file", expected.clone()] {
+        assert resolve_url(current, link) == expected
+        assert page_url(source, current, link)? == expected
+    }
+    for link in ["http://$host", "//$host.other", "https://$host:444", "https://$host@other.example"] {
+        assert try { let _ = page_url(source, current, "$link/$file")?; false } catch {
+            ReleaseError.BadListing { .. } => true
+            _ => ?
+        }
+    }
+}
+
+test "property irregular download reads only report accepted bytes and confirmed completion" (seed: u64, mut t: std.Tape) {
+    let limit = 1 + t.pick(64)
+    let length = 1 + t.pick(80)
+    let advertised = if t.pick(2) == 0 { length } else { 1 + t.pick(limit) }
+    let total: Option<u64> = if advertised <= limit { .Some(advertised) } else { .None }
+    let state: TransferState = .Receiving { limit: limit, received: 0, total: total }
+    let separate = t.pick(2) == 1
+    let received: u64 = 0
+    let last: Option<u64> = .None
+    while received < length {
+        let n = 1 + t.pick(std.num.min<u64>(length - received, 12))
+        let done = !separate && received + n == length
+        assert state is .Receiving { .. }
+        assert track_read(mut state, 0, false).is_none()
+        let event = track_read(mut state, n, done)
+        if received + n > limit {
+            assert event.is_none() && state is .Failed
+            break
+        }
+        received += n
+        let .Some(.Transfer { received: count, total: hint }) = event else { assert false; return }
+        assert count == received
+        if hint is .Some(size) { assert size == advertised && size <= limit && (count < size || (done && count == size)) }
+        last = hint
+    }
+    if length <= limit {
+        assert received == length
+        if separate && track_read(mut state, 0, true) is .Some(.Transfer { received: count, total: hint }) {
+            assert count == received && hint != last
+            last = hint
+        }
+        assert state is .Finished
+        assert last == if advertised == length { Option<u64>.Some(length) } else { .None }
+    } else {
+        assert state is .Failed
+    }
+    assert track_read(mut state, 1, true).is_none()
+}
+
+// Page boundaries are independent of release boundaries. The fake server only
+// answers requests for the expected numbered start, forge link or bucket token.
+priv layer Partitioned(move pages: Vec<str>, move bucket: bool): Fetch {
+    fn get(url: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { FetchError } {
+        for i in 0..pages.len() {
+            let suffix = if bucket {
+                if i == 0 { "?list-type=2&prefix=" } else { "&continuation-token=p$i" }
+            } else if i == 0 { "?per_page=100&page=1" } else { "?cursor=p$i" }
+            if !url.ends_with(suffix) { continue }
+            let more = i + 1 < pages.len()
+            if bucket {
+                let token = if more { "<NextContinuationToken>p${i + 1}</NextContinuationToken>" } else { "" }
+                let xml = "<ListBucketResult>${pages[i]}$token</ListBucketResult>"
+                return Response { data: std.bytes.of_str(xml) }
+            }
+            let next: Option<str> = if more { .Some("?cursor=p${i + 1}") } else { .None }
+            return Response { data: std.bytes.of_str("[${pages[i]}]"), next: next }
+        }
+        fail offline()
+    }
+}
+
+test "property pagination preserves release order, grouped assets and selection" (seed: u64, mut t: std.Tape) {
+    let count = 2 + t.pick(6)
+    let versions = ["1.$i.0" for i in 1..=count]
+    shuffle(mut versions, mut t)
+    for bucket in [false, true] {
+        let source: Source = if bucket { .S3 { bucket_url: "https://bucket.example" } } else { org_repo() }
+        let config = test_config(source, "/opt/app")
+        let rows: Vec<str> = []
+        if bucket {
+            for platform in ["macos-arm64", "linux-x64"] {
+                for v in versions { rows.push("<Contents><Key>app-v$v-$platform</Key></Contents>") }
+            }
+        } else {
+            for v in versions {
+                rows.push("{\"tag_name\":\"v$v\",\"assets\":[{\"name\":\"app-v$v-linux-x64\",\"url\":\"https://host/app\"}]}")
+            }
+        }
+        let pages: Vec<str> = []
+        let start: u64 = 0
+        while start < rows.len() {
+            let end = start + 1 + t.pick(std.num.min<u64>(3, rows.len() - start))
+            pages.push(std.text.join(rows.slice(start, end), if bucket { "" } else { "," }))
+            start = end
+        }
+        let result = provide { Partitioned(pages, bucket) } { list(source, 32)? }
+        assert !result.truncated && result.releases.len() == count
+        for i in 0..count {
+            let r = result.releases[i]
+            assert r.version == versions[i]
+            let linux = "app-v${r.version}-linux-x64"
+            assert names(r.assets) == if bucket { "app-v${r.version}-macos-arm64 $linux" } else { linux }
+        }
+        let found = choose(config, result)?
+        assert found.update is .Some(plan) && plan.release.version == "1.$count.0" && plan.asset.name == "app-v1.$count.0-linux-x64"
+    }
+}

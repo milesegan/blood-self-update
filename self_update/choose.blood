@@ -45,7 +45,7 @@ priv fn parse_config_version(text: str, field: str) -> semver.Version fails { Co
 
 /// Whether `next` is newer without crossing a major version, or a minor version below 1.0.
 priv fn is_compatible(current: semver.Version, next: semver.Version) -> bool {
-    next > current && next.major == current.major && (current.major > 0 || next.minor == current.minor)
+    next.cmp_precedence(current) == .Greater && next.major == current.major && (current.major > 0 || next.minor == current.minor)
 }
 
 priv fn plan_for(config: Config, release: Release, asset: Asset) -> Plan fails { ConfigError, ReleaseError } {
@@ -68,11 +68,12 @@ pub fn choose(config: Config, listing: Listing) -> Check fails { ConfigError, Re
     for i in 0..listing.releases.len() {
         if !offers(config, listing.releases[i]) { continue }
         let v = semver.Version.parse(listing.releases[i].version) catch { semver.Error { .. } => continue }
-        if v > current { newer.push(Candidate { version: v, index: i }) }
+        // Build metadata distinguishes exact versions but does not make an upgrade.
+        if v.cmp_precedence(current) == .Greater { newer.push(Candidate { version: v, index: i }) }
     }
     newer.sort_by { a, b =>
         if a.version > b.version { .Less } else if a.version < b.version { .Greater }
-        else if a.index < b.index { .Less } else { .Greater }
+        else if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
     }
     let result = Check { update: .None, truncated: listing.truncated }
     for c in newer {
@@ -93,11 +94,14 @@ priv fn choose_exact(config: Config, listing: Listing, current: semver.Version, 
     fails { ConfigError, ReleaseError } {
     let name = if wanted.starts_with("v") { wanted[1..wanted.len()].clone() } else { wanted.clone() }
     if parse_config_version(name, "upgrade")? == current { return Check { update: .None, truncated: listing.truncated } }
+    let listed = false
     for r in listing.releases {
         if r.version != name || !offers(config, r) { continue }
-        let .Some(asset) = match_asset(config, r)? else { fail .AssetMissing(name) }
+        listed = true
+        let .Some(asset) = match_asset(config, r)? else { continue }
         return Check { update: .Some(plan_for(config, r, asset)?), truncated: listing.truncated }
     }
+    if listed { fail .AssetMissing(name) }
     if listing.truncated { fail .BadListing("$name was not found before the page limit") }
     fail .ReleaseMissing(name)
 }

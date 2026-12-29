@@ -17,14 +17,15 @@ pub fn enclosing_app(executable: str) -> Option<str> {
 
 /// Writes the directory `member` of a `.tar.gz` into the empty directory `root`. Entries elsewhere
 /// in the archive are ignored and links are refused. `data` must already be verified.
-priv fn unpack_bundle(asset: str, root: str, data: [u8], member: str, limit: std.NonZeroU64) needs { std.sys.Fs }
+priv fn unpack_bundle(asset: str, root: str, data: [u8], member: str, limit: std.NonZeroU64, chunk: std.NonZeroU64)
+    needs { std.sys.Fs }
     fails { ReleaseError, std.sys.IoError } {
     let lower = std.text.ascii_lower_str(asset)
     if !lower.ends_with(".tar.gz") && !lower.ends_with(".tgz") { fail bad_archive(asset, "a bundle must be a .tar.gz") }
     let stream = BundleStream {
         gzip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: limit })
         reader: tar.Reader.with_options(tar.Options.extract())
-        limit: limit
+        limit: limit, chunk: chunk
     }
     let prefix = "$member/"
     let found = false
@@ -108,6 +109,7 @@ priv struct BundleStream {
     priv gzip: std.compress.gzip.Decoder
     priv reader: tar.Reader
     priv limit: std.NonZeroU64
+    priv chunk: std.NonZeroU64
     priv at: u64 = 0
     priv drain: bool = false
 }
@@ -132,14 +134,15 @@ priv fn BundleStream.next(mut s: BundleStream, asset: str, data: [u8]) -> tar.St
 // Bound both input and output. A full output chunk may leave buffered work in
 // the decoder, so drain it before handing over another compressed chunk.
 priv fn BundleStream.inflate(mut s: BundleStream, data: [u8], mut out: Vec<u8>) fails { std.compress.gzip.Error } {
+    let chunk: u64 = s.chunk
     if s.at == data.len {
-        let _ = s.gzip.finish_bounded(BUNDLE_CHUNK, mut out)?
+        let _ = s.gzip.finish_bounded(chunk, mut out)?
         return
     }
-    let n = if s.drain { 0 } else { std.num.min<u64>(BUNDLE_CHUNK, data.len - s.at) }
-    let (taken, made) = s.gzip.push_bounded(data[s.at..s.at + n], BUNDLE_CHUNK, mut out)?
+    let n = if s.drain { 0 } else { std.num.min<u64>(chunk, data.len - s.at) }
+    let (taken, made) = s.gzip.push_bounded(data[s.at..s.at + n], chunk, mut out)?
     s.at += taken
-    s.drain = made == BUNDLE_CHUNK
+    s.drain = made == chunk
 }
 
 priv fn gzip_error(asset: str, e: std.compress.gzip.Error, limit: std.NonZeroU64) -> ReleaseError {

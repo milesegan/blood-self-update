@@ -102,6 +102,15 @@ priv fn check_mappings(files: Vec<Mapping>) fails { ConfigError } {
         if !members.insert(file.member.clone()) { fail bad_destination("maps the same member twice") }
         if !paths.insert(file.path.clone()) { fail bad_destination("writes the same file twice") }
     }
+    // Check complete components after collecting all paths so order cannot hide a conflict.
+    for file in files {
+        let start: u64 = 0
+        loop {
+            let end = file.path.find_from("/", start) catch { NotFound {} => break }
+            if paths.contains(file.path[0..end]) { fail bad_destination("uses a mapped file as a directory") }
+            start = end + 1
+        }
+    }
 }
 
 /// Check a number from a file or flag with `std.NonZeroU64.check(n)`.

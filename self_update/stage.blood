@@ -61,7 +61,7 @@ priv fn unpack(plan: Plan, data: Vec<u8>) -> Staged needs { std.sys.Fs }
         }
         .Bundle { .. } => {
             make_dirs(root)?
-            unpack_bundle(asset, root, data, plan.member, limit)?
+            unpack_bundle(asset, root, data, plan.member, limit, BUNDLE_CHUNK)?
         }
     }
     Staged {

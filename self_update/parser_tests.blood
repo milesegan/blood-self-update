@@ -1,0 +1,83 @@
+namespace self_update
+
+// Exercise arbitrary bytes and single-byte mutations of otherwise valid documents.
+// Keep byte offsets in slices, since a cut can land inside a UTF-8 character.
+test "parser property listing mutations return a page or BadListing" (seed: u64, mut t: std.Tape) {
+    let noise = t.bytes(96)
+    let json = r#"[{"tag_name":"v1.2.3","name":"日本語","assets":[]}]"#
+    let xml = "<ListBucketResult><Contents><Key>é-v1.2.3-linux</Key></Contents></ListBucketResult>"
+    let manifest = r#"{"schema":1,"releases":[{"version":"1.2.3"}]}"#
+    for (source, text) in [
+        (org_repo(), json),
+        (Source.Manifest { url: "https://example.org/releases" }, manifest),
+        (Source.S3 { bucket_url: "https://bucket.example" }, xml)
+    ] {
+        let input = std.bytes.of_str(text)
+        let at = t.pick(input.len())
+        let backend = feed(source)
+        assert (try parse_page(backend, input[0..at])) is .Err(.BadListing { .. })
+        input[at] = t.pick(256).to_u8()
+        for bytes in [noise.clone(), input] {
+            match try parse_page(backend, bytes) {
+                .Ok(page) => for row in page.releases { let _ = semver.Version.parse(row.version)? }
+                .Err(e) => assert e is .BadListing { .. }
+            }
+        }
+    }
+}
+
+test "parser property release JSON requires direct fields of the right type" (seed: u64, mut t: std.Tape) {
+    let source = feed(org_repo())
+    let version = "1.2.${t.pick(100)}"
+    let nested = r#""tag_name":"v9.9.9","assets":[]"#
+    for _ in 0..t.pick(12) { nested = "\"meta\":{$nested}" }
+    let meta = "\"extra\":{$nested}"
+    let row = "[{$meta,\"tag_name\":\"v$version\",\"assets\":[]}]"
+    let page = parse_page(source, row)?
+    assert page.releases.len() == 1 && page.releases[0].version == version
+    for value in ["null", "false", "123", "{}", "[]"] {
+        let invalid = "[{$meta,\"tag_name\":$value,\"assets\":[]}]"
+        assert (try parse_page(source, invalid)) is .Err(.BadListing { .. })
+    }
+    assert (try parse_page(source, "[{$meta}]")) is .Err(.BadListing { .. })
+}
+
+test "parser property only direct S3 keys and pagination fields count" (seed: u64, mut t: std.Tape) {
+    let source = feed(.S3 { bucket_url: "https://bucket.example" })
+    let nested = "<Key>wrong-v9.9.9-x</Key><NextContinuationToken>wrong</NextContinuationToken>"
+    for _ in 0..(1 + t.pick(12)) { nested = "<Extra>$nested</Extra>" }
+    let key = "app-v1.0.${t.pick(100)}-linux"
+    let contents = "<Contents>$nested<Key>$key</Key></Contents>"
+    let page = parse_page(source, "<ListBucketResult>$nested$contents</ListBucketResult>")?
+    assert page.continuation.is_none() && page.releases.len() == 1
+    assert page.releases[0].assets[0].name == key
+    let broken = contents.replace("</Extra>", "</Other>")
+    assert (try parse_page(source, "<ListBucketResult>$broken</ListBucketResult>")) is .Err(.BadListing { .. })
+}
+
+test "parser property quoted Link text cannot inject a next page" (seed: u64, mut t: std.Tape) {
+    let noise = t.utf8(48)
+    let title = noise.replace("\\", "\\\\").replace("\"", "\\\"")
+    let decoy = "<prev>; title=\"$title, <wrong>; rel=next; \\\"more\\\"\"; rel=prev"
+    let target = "?after=${t.pick(100)},${t.pick(100)}"
+    assert next_link(decoy).is_none()
+    assert next_link("$decoy, <$target>; rel=\"alternate NeXt\"") == .Some(target)
+    if next_link(noise) is .Some(url) { assert noise.contains("<$url>") }
+}
+
+test "parser property malformed checksum lines cannot supply a digest" (seed: u64, mut t: std.Tape) {
+    let noise = t.utf8(48)
+    let name = "file-${t.pick(100)}) = release"
+    let digest = std.enc.hex_32(std.crypto.sha256(noise))
+    let at = t.pick(digest.len())
+    let broken = "${digest[0..at]}!${digest[at + 1..digest.len()]}"
+    let other = "$digest  bin/$name.sig\nSHA256 (dist/$name.old) = $digest"
+    assert (try checksum_from_sums(other, name)) is .Err(.Untrusted { why: .Missing, .. })
+    for bad in [broken, digest[0..at].clone(), "$digest$digest!"] {
+        assert (try checksum_from_sums("$other\n$bad *$name", name)) is .Err(.Untrusted { .. })
+    }
+    assert checksum_from_sums("$other\nSHA256 (dist/$name) = $digest", name)? == "sha256:$digest"
+    if (try checksum_from_sums(noise, name)) is .Ok(value) {
+        assert (value.starts_with("sha256:") && value.len() == 71) || (value.starts_with("sha512:") && value.len() == 135)
+    }
+}
