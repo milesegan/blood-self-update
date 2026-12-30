@@ -1,6 +1,6 @@
 Package {
     name: "self_update.terminal"
-    version: "0.3.0"
+    version: "0.4.0"
     test_deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
     deps: [
         Dep { name: "self_update", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }

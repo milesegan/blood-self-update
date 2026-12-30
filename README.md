@@ -24,7 +24,7 @@ Dep {
     name: "self_update"
     source: .Git {
         url: "https://github.com/milesegan/blood-self-update.git"
-        tag: "v0.3.0"
+        tag: "v0.4.0"
         path: "self_update"
     }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -95,8 +95,7 @@ This detects replacement by another installer, not changes to a file in place.
 
 ## Update the running Developer ID app
 
-The macOS integration requires a revision containing `MacNative`
-(the v0.3.0 tag predates it). On macOS the package links Foundation and Security.
+Starting with v0.4.0, the package links Foundation and Security on macOS for `MacNative`.
 Other platforms can continue using the portable API. No new capabilities are required.
 
 Provide `self_update.MacNative` at the application entry point. Read
@@ -213,7 +212,7 @@ more than once in the release. macOS files marked only `universal` need `.Named`
 
 ## Use a signed Rune feed
 
-Use a revision containing `RuneFeed` (newer than v0.3.0). The existing grants and
+`RuneFeed` is available starting with v0.4.0. The existing grants and
 FFI settings still apply. Use `feed.check(config)` for Rune schema 1 full releases.
 The regular `config.check()` continues to read our separate `releases[]` format.
 
@@ -375,7 +374,7 @@ Dep {
     name: "self_update.terminal"
     source: .Git {
         url: "https://github.com/milesegan/blood-self-update.git"
-        tag: "v0.3.0"
+        tag: "v0.4.0"
         path: "terminal"
     }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
