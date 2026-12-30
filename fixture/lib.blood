@@ -1,0 +1,32 @@
+namespace fixture
+
+priv layer Offline(move resources: str): self_update.Fetch needs { std.sys.Fs } {
+    fn get(url: str, accept: self_update.Accept, limit: std.NonZeroU64) -> self_update.Response
+        fails { self_update.FetchError } {
+        let file = if accept == .Listing { "feed.json" } else { "payload.tar.gz" }
+        let data = std.sys.Fs.read_regular_bounded_nofollow("$resources/$file", limit) ??
+            fail .Network { host: "fixture", reason: "missing file" }
+        self_update.Response { data: std.bytes.Bytes.into_vec(move data) }
+    }
+}
+
+priv layer Log: self_update.Progress needs { std.sys.Stdio } {
+    fn report(event: self_update.Event) { std.sys.Stdio.eprintln("$event") }
+}
+
+@export("fixture_update")
+pub fn update() -> u64 {
+    provide { std.sys.Host, self_update.MacNative, self_update.MacHandoff } {
+        let policy = self_update.SandboxPolicy.running() ?? return 0
+        let app = self_update.MacBundle.running("") ?? return 0
+        provide { Offline("${app.path}/Contents/Resources"), Log } {
+            let result = policy.check() ?? return 0
+            let offer = result ?? return 0
+            let handoff = offer.install_and_relaunch() ?? return 0
+            match handoff {
+                .Quit => 1
+                .Manual(url) => { std.sys.Stdio.eprintln("Download $url"); 2 }
+            }
+        }
+    }
+}

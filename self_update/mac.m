@@ -1,5 +1,4 @@
-#import <Foundation/Foundation.h>
-#import <Security/Security.h>
+#import "peer.h"
 #import <mach-o/ldsyms.h>
 
 static NSString *stringValue(id value) {
@@ -43,33 +42,16 @@ uint64_t su_signed_bundle(const uint8_t *path, size_t length, uint8_t *out, size
         NSString *name = [[NSString alloc] initWithBytes:path length:length encoding:NSUTF8StringEncoding];
         if (!name.length) return 0;
         NSURL *candidate = [NSURL fileURLWithPath:name isDirectory:YES];
-        NSBundle *app = NSBundle.mainBundle;
-        SecCodeRef running = NULL;
+        NSString *rule = peerRule(NSBundle.mainBundle.bundleIdentifier);
         SecStaticCodeRef staged = NULL;
         SecRequirementRef requirement = NULL;
-        CFDictionaryRef details = NULL;
-        BOOL valid = NO;
-        if (SecCodeCopySelf(kSecCSDefaultFlags, &running) == errSecSuccess &&
-            SecCodeCopySigningInformation(running, kSecCSSigningInformation, &details) == errSecSuccess &&
-            SecStaticCodeCreateWithPath((__bridge CFURLRef)candidate, kSecCSDefaultFlags, &staged) == errSecSuccess) {
-            NSString *team = ((__bridge NSDictionary *)details)[(__bridge id)kSecCodeInfoTeamIdentifier];
-            NSString *identifier = app.bundleIdentifier;
-            // Require a Developer ID Application signature from our own team.
-            NSString *rule = [NSString stringWithFormat:
-                @"anchor apple generic and identifier \"%@\" and certificate leaf[subject.OU] = \"%@\""
-                @" and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
-                @" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists", identifier, team];
-            if (team.length && identifier.length &&
-                SecRequirementCreateWithString((__bridge CFStringRef)rule, 0, &requirement) == errSecSuccess &&
-                SecStaticCodeCheckValidity(staged, kSecCSStrictValidate | kSecCSCheckNestedCode |
-                    kSecCSCheckAllArchitectures, requirement) == errSecSuccess) {
-                valid = YES;
-            }
-        }
-        if (details) CFRelease(details);
+        BOOL valid = rule &&
+            SecStaticCodeCreateWithPath((__bridge CFURLRef)candidate, 0, &staged) == errSecSuccess &&
+            SecRequirementCreateWithString((__bridge CFStringRef)rule, 0, &requirement) == errSecSuccess &&
+            SecStaticCodeCheckValidity(staged, kSecCSStrictValidate | kSecCSCheckNestedCode |
+                kSecCSCheckAllArchitectures, requirement) == errSecSuccess;
         if (requirement) CFRelease(requirement);
         if (staged) CFRelease(staged);
-        if (running) CFRelease(running);
         if (!valid) return 0;
         NSDictionary *info = metadata(candidate);
         NSArray *cpus = CFBridgingRelease(CFBundleCopyExecutableArchitecturesForURL((__bridge CFURLRef)candidate));
@@ -81,5 +63,55 @@ uint64_t su_signed_bundle(const uint8_t *path, size_t length, uint8_t *out, size
                         @"architecture":@([cpus containsObject:@(_mh_execute_header.cputype)]),
                         @"minimum":minimum ?: @"", @"major":@(os.majorVersion),
                         @"minor":@(os.minorVersion), @"patch":@(os.patchVersion)}, out, capacity);
+    }
+}
+
+uint64_t su_policy(uint8_t *out, size_t capacity) {
+    @autoreleasepool {
+        NSDictionary *info = NSBundle.mainBundle.infoDictionary[@"BloodUpdate"];
+        if (![info isKindOfClass:NSDictionary.class] || ![NSJSONSerialization isValidJSONObject:info]) return 0;
+        return encode(info, out, capacity);
+    }
+}
+
+uint64_t su_handoff(const uint8_t *manifest, size_t length, const uint8_t *archive, size_t size) {
+    @autoreleasepool {
+        NSString *name = [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:@".installer"];
+        NSString *rule = peerRule(name);
+        if (!rule) return 0;
+        xpc_connection_t service = xpc_connection_create(name.UTF8String, NULL);
+        if (!service || xpc_connection_set_peer_code_signing_requirement(service, rule.UTF8String)) return 0;
+        xpc_connection_set_event_handler(service, ^(xpc_object_t event) { (void)event; });
+        xpc_connection_activate(service);
+        xpc_object_t request = xpc_dictionary_create_empty();
+        xpc_dictionary_set_data(request, "manifest", manifest, length);
+        xpc_dictionary_set_data(request, "archive", archive, size);
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block xpc_object_t response = nil;
+        xpc_connection_send_message_with_reply(service, request, NULL, ^(xpc_object_t reply) {
+            if (xpc_get_type(reply) == XPC_TYPE_DICTIONARY)
+                response = reply;
+            dispatch_semaphore_signal(done);
+        });
+        long timeout = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC));
+        uint64_t status = !timeout && response ? xpc_dictionary_get_uint64(response, "status") : 0;
+        if (status == 1) {
+            xpc_object_t ack = xpc_dictionary_create_reply(response);
+            // A suspended host may resume after the helper has discarded the stage.
+            double remaining = xpc_dictionary_get_double(response, "expires") - NSProcessInfo.processInfo.systemUptime;
+            if (!ack || !(remaining > 0 && remaining <= 5)) {
+                xpc_connection_cancel(service);
+                return 0;
+            }
+            xpc_dictionary_set_bool(ack, "quit", true);
+            xpc_connection_send_message(service, ack);
+            // The host can terminate as soon as this function returns.
+            xpc_connection_send_barrier(service, ^{ dispatch_semaphore_signal(done); });
+            // Once enqueued, the acknowledgment may already have reached the
+            // installer. A delayed local barrier cannot revoke that decision.
+            dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC)));
+        }
+        xpc_connection_cancel(service);
+        return status;
     }
 }

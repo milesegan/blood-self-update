@@ -6,8 +6,9 @@ Lets a Blood program find, verify and install its own updates. It can replace
 - a whole macOS app bundle, checked and then exchanged in one step.
 
 Releases can come from GitHub, GitLab, Gitea, Gitee, an S3 bucket or a JSON manifest. Archives
-can be required to carry a publisher signature. The replaced version is kept so you can go back
-to it. Calls block until they finish. Run updates in a background task if your program has a UI.
+can be required to carry a publisher signature. Ordinary installs keep the replaced version
+by default. The sandbox installer holds it through the launch request. Calls block until
+they finish. Run updates in a background task if your program has a UI.
 Progress is silent by default.
 
 HTTP and TLS come from Blood's own packages, so no external HTTP program is needed. Built with
@@ -37,6 +38,39 @@ Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random,
 the `grants` from [workspace.blood](workspace.blood) into your own workspace, then run
 `blood pkg lock`. The optional `Inspector.Codesign` layer runs `/usr/bin/codesign` through
 `std.sys.Process`.
+
+## Sandboxed Developer ID apps (0.5.0 preview)
+
+The dependency examples pin the published 0.4.0 API. For this unreleased path use the
+matching checkout of `self_update` and [installer](installer), with the same capabilities
+and `allow_ffi: true`. The host uses Foundation and Security. Only the separately signed
+XPC service needs AppKit for relaunch. See the [packaging and test guide](docs/sandbox.md)
+and the [offline signed fixture](fixture/run.py).
+
+Provide `MacNative`, `MacHandoff`, your usual `Fetch` and a `Progress` observer.
+Display `offer.version()` and `offer.number()` before asking to install.
+The handoff reports readiness to quit. It cannot report successful installation
+to a process that has already exited.
+
+```blood
+namespace demo.sandbox
+
+/// Run on a worker with MacNative, MacHandoff, Fetch and Progress provided at the root.
+/// A UI can keep the offer and call install_and_relaunch after the user agrees to quit.
+pub fn check() -> Option<self_update.SandboxUpdate>
+    needs { self_update.MacNative, self_update.MacHandoff, self_update.Fetch, self_update.Progress }
+    fails { self_update.ConfigError, self_update.FetchError, self_update.ReleaseError, self_update.TrustError } {
+    let policy = self_update.SandboxPolicy.running() ?? return .None
+    policy.check()?
+}
+
+/// On Quit, finish saving state and exit normally. On Manual, show the URL and keep running.
+pub fn install(move offer: self_update.SandboxUpdate) -> self_update.Handoff
+    needs { self_update.Fetch, self_update.MacHandoff, self_update.Progress }
+    fails { self_update.ConfigError, self_update.FetchError, self_update.ReleaseError, self_update.TrustError } {
+    offer.install_and_relaunch()?
+}
+```
 
 ## Replace an executable
 

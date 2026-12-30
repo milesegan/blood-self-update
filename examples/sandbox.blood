@@ -1,0 +1,17 @@
+namespace demo.sandbox
+
+/// Run on a worker with MacNative, MacHandoff, Fetch and Progress provided at the root.
+/// A UI can keep the offer and call install_and_relaunch after the user agrees to quit.
+pub fn check() -> Option<self_update.SandboxUpdate>
+    needs { self_update.MacNative, self_update.MacHandoff, self_update.Fetch, self_update.Progress }
+    fails { self_update.ConfigError, self_update.FetchError, self_update.ReleaseError, self_update.TrustError } {
+    let policy = self_update.SandboxPolicy.running() ?? return .None
+    policy.check()?
+}
+
+/// On Quit, finish saving state and exit normally. On Manual, show the URL and keep running.
+pub fn install(move offer: self_update.SandboxUpdate) -> self_update.Handoff
+    needs { self_update.Fetch, self_update.MacHandoff, self_update.Progress }
+    fails { self_update.ConfigError, self_update.FetchError, self_update.ReleaseError, self_update.TrustError } {
+    offer.install_and_relaunch()?
+}

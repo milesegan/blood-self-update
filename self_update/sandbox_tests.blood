@@ -1,0 +1,143 @@
+namespace self_update
+
+priv fn sandbox_policy() -> SandboxPolicy {
+    SandboxPolicy {
+        feed: "https://host/feed", key: std.enc.base64_str(std.crypto.ed25519_public(SEED), .Standard),
+        app: "demo", artifact: "cli", channel: "stable", target: "linux-x86_64",
+        directory: "https://host/", name: "Demo"
+    }
+}
+
+priv fn sandbox_host(path: str) -> MacBundle {
+    MacBundle { path: path.clone(), identifier: "org.example.Demo", build: "10", version: "0.7", feed: "" }
+}
+
+priv fn sandbox_manifest(b: Build) -> str {
+    sample_manifest(signed_feed(""), b).replace("/v${b.version}/demo\"", "/Demo-${b.version}.tar.gz\"")
+}
+
+test "sandbox normalizes only numeric marketing versions and requires increasing builds" {
+    let policy = sandbox_policy()
+    let host = sandbox_host("/Apps/Demo.app")
+    let b = sample_build(11, "data")
+    b.version = "0.7.0"
+    let manifest = sandbox_manifest(b)
+    let offer = sandbox_offer(policy, host, std.bytes.of_str(manifest))? ?? fail invalid_feed("missing")
+    assert offer.number() == 11 && offer.version() == "0.7.0"
+    assert offer.plan.asset().url == "https://host/Demo-0.7.0.tar.gz"
+    for change in [("Demo-0.7.0", "Demo-0.6.0"), ("host/", "other/"), ("tar.gz", "zip"), ("0.7.0", "0.8.0")] {
+        assert refused_sandbox(policy, host, std.bytes.of_str(manifest.replace(change.0, change.1)))
+    }
+    for bad in ["", "-1", "0", "01", "10.0", "18446744073709551616"] { assert decimal_build(bad).is_none() }
+    for bad in ["0", "v0.7", "0.7-beta", "0.7.0+11", "0.7.0.1", "0..7"] { assert marketing(bad).is_none() }
+    b.sequence = 10
+    assert sandbox_offer(policy, host, std.bytes.of_str(sandbox_manifest(b)))?.is_none()
+    for bad in [(9u64, "0.8.0"), (10, "0.8.0"), (11, "0.6.9"), (11, "0.7.1-beta")] {
+        b.sequence = bad.0
+        b.version = bad.1.clone()
+        assert refused_sandbox(policy, host, std.bytes.of_str(sandbox_manifest(b)))
+    }
+    for bad in ["relative.app", "/../Demo.app", "/not-app"] {
+        assert refused_sandbox(policy, sandbox_host(bad), std.bytes.of_str(manifest))
+    }
+    policy.name = "../Demo"
+    assert refused_sandbox(policy, host, std.bytes.of_str(manifest))
+}
+
+priv fn test_candidate() -> SandboxCandidate {
+    let app = sandbox_host("/stage/Demo.app")
+    app.build = "11"
+    SandboxCandidate { app: app, minimum: "15.0", major: 15, minor: 1, patch: 0 }
+}
+
+test "sandbox requires the signed build, identity and compatible system" {
+    let host = sandbox_host("/Apps/Demo.app")
+    let candidate = test_candidate()
+    let b = sample_build(11, "data")
+    b.version = "0.7.0"
+    assert matches_build(candidate, host, b)
+    for bad in ["", "16", "15.1.1", "invalid"] {
+        candidate.minimum = bad.clone()
+        assert !matches_build(candidate, host, b)
+    }
+    candidate = test_candidate()
+    candidate.app.identifier = "org.other"
+    assert !matches_build(candidate, host, b)
+    candidate = test_candidate()
+    candidate.app.build = "12"
+    assert !matches_build(candidate, host, b)
+    candidate = test_candidate()
+    candidate.app.version = "0.6"
+    assert !matches_build(candidate, host, b)
+}
+
+priv layer FakeInstaller(move mode: str): Installer needs { std.sys.Fs } {
+    fn inspect(path: str) -> Option<SandboxCandidate> {
+        if mode == "signature" { return .None }
+        if mode == "changed" {
+            if std.sys.Fs.exists("$path/seen") ?? true { return .None }
+            std.sys.write_text("$path/seen", "") ?? return .None
+        }
+        .Some(test_candidate())
+    }
+    fn await_exit() -> bool { mode != "timeout" }
+    fn launch(original: bool) -> SandboxLaunch {
+        if original { return .Accepted }
+        if mode == "failure" { return .Refused }
+        if mode == "uncertain" { return .Unknown }
+        .Accepted
+    }
+}
+
+test "sandbox checks the private payload before extraction and recovers on refused launch" {
+    provide { std.sys.Host, Progress.Silent } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = temp.join("Demo.app")?
+        std.sys.Fs.make_dir_all(app)?
+        std.sys.write_text("$app/old", "original")?
+        let host = sandbox_host(app)
+        let policy = sandbox_policy()
+        let payload = bundle_archive([bundle_file("Demo.app/new", "replacement", 420)])?
+        let b = Build { sequence: 11, version: "0.7.0", size: payload.len(), digest: std.enc.hex_32(std.crypto.sha256(payload)) }
+        let manifest = sandbox_manifest(b)
+        for mode in ["signature", "timeout", "changed", "failure"] {
+            provide { FakeInstaller(mode.clone()) } {
+                assert serve_sandbox(host, policy, manifest, payload) == 0
+                assert std.sys.Fs.read_text("$app/old")? == "original"
+                assert listing(temp.path())? == "Demo.app"
+            }
+        }
+        provide { FakeInstaller("uncertain") } {
+            let other = temp.join("Other.app")?
+            std.sys.Fs.make_dir_all(other)?
+            std.sys.write_text("$other/old", "preserve")?
+            assert serve_sandbox(sandbox_host(other), policy, manifest, payload) == 0
+            assert std.sys.Fs.read_text("$other/new")? == "replacement"
+            let stage = ""
+            for entry in std.sys.Fs.list(temp.path())? {
+                if entry.name.starts_with(".Other.app.update-") { stage = temp.join(entry.name)? }
+            }
+            assert !stage.is_empty()
+            assert std.sys.Fs.read_text("$stage/candidate/Other.app/old")? == "preserve"
+            std.sys.Fs.remove_tree(stage)?
+            std.sys.Fs.remove_tree(other)?
+        }
+        provide { FakeInstaller("ok") } {
+            assert serve_sandbox(host, policy, manifest.replace("0.7.0", "0.8.0"), payload) == 0
+            assert serve_sandbox(host, policy, manifest, "short") == 0
+            let altered = payload.clone()
+            altered[0] ^= 1
+            assert serve_sandbox(host, policy, manifest, altered) == 0
+            assert listing(temp.path())? == "Demo.app"
+            assert serve_sandbox(host, policy, manifest, payload) == 1
+            assert std.sys.Fs.read_text("$app/new")? == "replacement"
+            assert listing(temp.path())? == "Demo.app"
+        }
+    }
+}
+
+priv fn refused_sandbox(policy: SandboxPolicy, host: MacBundle, move raw: Vec<u8>) -> bool {
+    let result: Option<Option<SandboxUpdate>> = try sandbox_offer(policy, host, move raw)
+    result.is_none()
+}

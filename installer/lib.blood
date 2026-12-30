@@ -1,0 +1,35 @@
+namespace installer
+
+priv extern service Native {
+    fn inspect(path: [u8], mut data: [u8]) -> u64 = "su_inspect"
+    fn wait() -> bool = "su_exit"
+    fn launch(original: bool) -> u64 = "su_launch"
+}
+
+priv layer Platform: self_update.Installer needs { Native } {
+    fn inspect(path: str) -> Option<self_update.SandboxCandidate> {
+        let data = Vec.filled<u8>(16384, 0)
+        let count = Native.inspect(std.bytes.of_str(path), mut data)
+        let result = std.json.decode_bytes<self_update.SandboxCandidate>(data[0..count]) ?? return .None
+        .Some(move result)
+    }
+    fn await_exit() -> bool { Native.wait() }
+    fn launch(original: bool) -> self_update.SandboxLaunch {
+        match Native.launch(original) {
+            0 => .Refused
+            1 => .Accepted
+            _ => .Unknown
+        }
+    }
+}
+
+@export("su_install")
+pub fn install(host: [u8], settings: [u8], manifest: [u8], archive: [u8]) -> u64 {
+    let app = std.json.decode_bytes<self_update.MacBundle>(host) ?? return 0
+    let policy = std.json.decode_bytes<self_update.SandboxPolicy>(settings) ?? return 0
+    provide { std.sys.Host, Native, self_update.Progress.Silent } {
+        provide { Platform } {
+            self_update.serve_sandbox(app, policy, manifest, archive)
+        }
+    }
+}

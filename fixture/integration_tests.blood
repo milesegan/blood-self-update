@@ -1,0 +1,16 @@
+namespace fixture
+
+test "opt in signed sandbox relaunch" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOOD_FIXTURE_IDENTITY").is_none() { return }
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cmd = std.sys.command("/usr/bin/python3")
+        cmd.args = ["fixture/run.py", temp.path().clone()]
+        cmd.timeout_ns = 200_000_000_000
+        let result = std.sys.Process.run_status(cmd)?
+        dbg(result.stderr)
+        dbg(result.stdout)
+        assert result.status == .Code(0)
+    }
+}

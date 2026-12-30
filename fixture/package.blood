@@ -1,0 +1,7 @@
+Package {
+    name: "fixture"
+    ffi: Ffi { symbols: ["fixture_update"] }
+    deps: [
+        Dep { name: "self_update", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
