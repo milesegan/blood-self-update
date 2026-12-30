@@ -27,7 +27,7 @@ test "property release policy and skipped versions survive permutations" (seed: 
     shuffle(mut releases, mut t)
     assert chosen(releases, config)? == ordered
     let found = choose(config, Listing { releases: releases })?
-    assert found.update is .Some(plan) && plan.release.version == expected
+    assert found.update is .Some(plan) && plan.release().version == expected
 }
 
 test "property build metadata alone never makes a newer release" (seed: u64, mut t: std.Tape) {
@@ -103,7 +103,7 @@ test "property archive paths stay rooted and reject unsafe components anywhere" 
     let pattern = parts.clone()
     pattern[index] = "{{ name }}"
     let template = std.text.join(pattern, "/")
-    assert member_path(template, [("name", parts[index].clone())])? == path
+    assert member_path(template, [("name", parts[index].clone())])?.value == path
     // A variable represents one component even when both sides of a slash are safe.
     assert try { let _ = member_path(template, [("name", "a/b")])?; false } catch {
         ReleaseError.UnsafeName { .. } => true
@@ -287,6 +287,26 @@ test "property pagination preserves release order, grouped assets and selection"
             assert names(r.assets) == if bucket { "app-v${r.version}-macos-arm64 $linux" } else { linux }
         }
         let found = choose(config, result)?
-        assert found.update is .Some(plan) && plan.release.version == "1.$count.0" && plan.asset.name == "app-v1.$count.0-linux-x64"
+        assert found.update is .Some(plan) && plan.release().version == "1.$count.0" && plan.asset().name == "app-v1.$count.0-linux-x64"
     }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn valid_metadata(plan: Plan, path: str, digest: str) -> bool {
+    plan.release().version == "1.1.0" && plan.asset().name == "app-x86_64-linux" &&
+        safe_member(path) && parse_sha256(digest).is_some()
+}
+
+test "borrowed and consumed listings select the same asset without copying during inspection" {
+    let config = test_config(org_repo(), "/opt/app")
+    config.upgrade = .Exact("1.1.0")
+    let listing = Listing { releases: [release("1.2.0"), release("1.1.0")] }
+    listing.releases[1].assets.insert(0, asset("notes"))?
+    let .Some(borrowed) = choose(config, listing)?.update else { assert false; return }
+    assert listing.releases[1].assets.len() == 2
+    let .Some(owned) = choose_owned(config, move listing, .None)?.update else { assert false; return }
+    let digest = std.enc.hex_32(std.crypto.sha256("body"))
+    assert valid_metadata(borrowed, "démø/bin/app", digest)
+    assert valid_metadata(owned, "bin/app", digest)
+    for path in ["", "/app", "bin/", "bin//app", "bin/../app"] { assert !valid_metadata(owned, path, digest) }
 }

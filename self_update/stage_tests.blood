@@ -46,13 +46,13 @@ test "a file is replaced, kept and rolled back once" {
     }
 }
 
-test "without keep_previous nothing is left behind, not even an older version" {
+test "with DiscardPrevious nothing is left behind, not even an older version" {
     provide { Progress.Silent, std.sys.Host, Inspector.None } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let config = test_config(org_repo(), temp.join("app")?)
         for body in ["one", "two"] { let _ = install(config, body)? }
-        config.keep_previous = false
+        config.recovery = .DiscardPrevious
         assert install(config, "three")?.previous is .None
         assert listing(temp.path())? == "app"
         assert try { rollback(config.destination)?; false } catch { InstallError.NoBackup { .. } => true, _ => ? }

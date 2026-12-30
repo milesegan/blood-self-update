@@ -17,12 +17,21 @@ pub struct Skipped {
 
 /// An update that is available but not downloaded.
 pub struct Plan {
-    pub release: Release
-    pub asset: Asset
-    priv config: Config
+    priv selected: Release
+    priv index: u64
+    priv seal: Option<Seal> = .None
+    priv destination: Destination
+    priv current_version: str
+    priv limits: Limits
+    priv recovery: RecoveryPolicy
     /// The path to take from the archive, for a file or a bundle.
-    priv member: str
+    priv member: Option<MemberPath>
 }
+
+/// Borrow the exact release and asset selected during discovery.
+pub fn Plan.release(plan: Plan) -> view Release { plan.selected }
+
+pub fn Plan.asset(plan: Plan) -> view Asset { plan.selected.assets[plan.index] }
 
 pub struct Check {
     pub update: Option<Plan>
@@ -48,18 +57,51 @@ priv fn is_compatible(current: semver.Version, next: semver.Version) -> bool {
     next.cmp_precedence(current) == .Greater && next.major == current.major && (current.major > 0 || next.minor == current.minor)
 }
 
-priv fn plan_for(config: Config, release: Release, asset: Asset) -> Plan fails { ConfigError, ReleaseError } {
-    let values = variables(config, release)
-    let member = match config.destination {
-        .File { member, .. } => member_path(member, values)?
-        .Bundle { member, .. } => member_path(member, values)?
-        .Tree { .. } => ""
-    }
-    Plan { release: release.clone(), asset: asset.clone(), config: config.clone(), member: member }
+priv struct Selection {
+    pick: Option<(u64, u64)> = .None
+    skipped: Vec<Skipped> = []
 }
 
-/// Decides what to update to. Does no I/O.
+priv fn make_plan(config: Config, move release: Release, index: u64, move seal: Option<Seal>) -> Plan
+    fails { ConfigError, ReleaseError } {
+    if seal.is_none() { ordinary(config)? }
+    let member: Option<MemberPath> = match config.destination {
+        .File { member, .. } | .Bundle { member, .. } => .Some(member_path(member, variables(config, release))?)
+        .Tree { .. } => .None
+    }
+    Plan {
+        selected: move release, index: index, seal: move seal, member: move member
+        destination: config.destination.clone(), current_version: config.current_version.clone()
+        limits: config.limits, recovery: config.recovery
+    }
+}
+
+priv fn ordinary(config: Config) fails { ConfigError } {
+    if config.recovery == .Supervised { fail invalid_policy("supervision requires RuneFeed.check") }
+}
+
+/// Borrowed listings remain available to callers. Copy only the winning release.
 pub fn choose(config: Config, listing: Listing) -> Check fails { ConfigError, ReleaseError } {
+    ordinary(config)?
+    let selected = select_release(config, listing)?
+    let update: Option<Plan> = if selected.pick is .Some(p) {
+        .Some(make_plan(config, listing.releases[p.0].clone(), p.1, .None)?)
+    } else { .None }
+    Check { update: move update, skipped: move selected.skipped, truncated: listing.truncated }
+}
+
+// Network listings have one consumer. Move the selected release, including its assets.
+priv fn choose_owned(config: Config, move listing: Listing, move seal: Option<Seal>) -> Check
+    fails { ConfigError, ReleaseError } {
+    let selected = select_release(config, listing)?
+    let update: Option<Plan> = if selected.pick is .Some(p) {
+        let release = listing.releases.swap_remove(p.0) ?? fail .BadListing("missing selected release")
+        .Some(make_plan(config, move release, p.1, move seal)?)
+    } else { .None }
+    Check { update: move update, skipped: move selected.skipped, truncated: listing.truncated }
+}
+
+priv fn select_release(config: Config, listing: Listing) -> Selection fails { ConfigError, ReleaseError } {
     check_destination(config.destination)?
     if config.destination is .Tree { files, .. } { check_mappings(files)? }
     let current = parse_config_version(config.current_version, "current_version")?
@@ -75,14 +117,14 @@ pub fn choose(config: Config, listing: Listing) -> Check fails { ConfigError, Re
         if a.version > b.version { .Less } else if a.version < b.version { .Greater }
         else if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
     }
-    let result = Check { update: .None, truncated: listing.truncated }
+    let result = Selection {}
     for c in newer {
         let r = listing.releases[c.index]
         let why: Skip = .NoAsset
         if !config.prereleases && (r.prerelease || !c.version.pre.is_empty()) { why = .Prerelease }
         else if config.upgrade is .Compatible && !is_compatible(current, c.version) { why = .Major }
-        else if match_asset(config, r)? is .Some(asset) {
-            result.update = .Some(plan_for(config, r, asset)?)
+        else if match_index(config, r)? is .Some(asset) {
+            result.pick = .Some((c.index, asset))
             break
         }
         result.skipped.push(Skipped { version: r.version.clone(), why: why })
@@ -90,16 +132,17 @@ pub fn choose(config: Config, listing: Listing) -> Check fails { ConfigError, Re
     result
 }
 
-priv fn choose_exact(config: Config, listing: Listing, current: semver.Version, wanted: str) -> Check
+priv fn choose_exact(config: Config, listing: Listing, current: semver.Version, wanted: str) -> Selection
     fails { ConfigError, ReleaseError } {
     let name = if wanted.starts_with("v") { wanted[1..wanted.len()].clone() } else { wanted.clone() }
-    if parse_config_version(name, "upgrade")? == current { return Check { update: .None, truncated: listing.truncated } }
+    if parse_config_version(name, "upgrade")? == current { return Selection {} }
     let listed = false
-    for r in listing.releases {
+    for i in 0..listing.releases.len() {
+        let r = listing.releases[i]
         if r.version != name || !offers(config, r) { continue }
         listed = true
-        let .Some(asset) = match_asset(config, r)? else { continue }
-        return Check { update: .Some(plan_for(config, r, asset)?), truncated: listing.truncated }
+        let .Some(asset) = match_index(config, r)? else { continue }
+        return Selection { pick: .Some((i, asset)) }
     }
     if listed { fail .AssetMissing(name) }
     if listing.truncated { fail .BadListing("$name was not found before the page limit") }
@@ -113,9 +156,10 @@ priv fn offers(config: Config, release: Release) -> bool {
 
 /// Looks for an update without downloading it.
 pub fn check(config: Config) -> Check needs { Fetch, Progress } fails { ConfigError, FetchError, ReleaseError } {
+    ordinary(config)?
     Progress.report(.Checking)
-    let found = choose(config, list(config.source, config.limits.pages)?)?
-    if found.update is .Some(plan) { Progress.report(.Available(plan.release.version.clone())) }
+    let found = choose_owned(config, list(config.source, config.limits.pages)?, .None)?
+    if found.update is .Some(plan) { Progress.report(.Available(plan.release().version.clone())) }
     else { Progress.report(.NoUpdate(found.truncated)) }
     found
 }

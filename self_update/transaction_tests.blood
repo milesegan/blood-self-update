@@ -30,7 +30,7 @@ priv fn check_stale_backup(keep: bool) needs { std.sys.Fs, std.sys.Env, Inspecto
         if tree { config.destination = .Tree { path: path.clone(), files: [Mapping { member: "app", path: "app" }] } }
         let _ = install_version(config, "one")?
         assert install_version(config, "two")?.previous == .Some(temp.join(".app.previous")?)
-        config.keep_previous = keep
+        config.recovery = if keep { .KeepPrevious } else { .DiscardPrevious }
         provide { FailAfterReplace(if keep { 2 } else { 1 }) } {
             assert install_version(config, "three")?.previous is .None
         }
@@ -70,7 +70,7 @@ test "a wrong-kind backup is refused before replacing the live version" {
         let path = temp.join("app")?
         let backup = temp.join(".app.previous")?
         let config = test_config(org_repo(), path)
-        config.keep_previous = false
+        config.recovery = .DiscardPrevious
         std.sys.write_text(path, "live")?
         std.sys.Fs.make_dir_all(backup)?
         std.sys.write_text("$backup/app", "unrelated")?
@@ -80,5 +80,82 @@ test "a wrong-kind backup is refused before replacing the live version" {
         }
         assert std.sys.Fs.read_text(path)? == "live" && std.sys.Fs.read_text("$backup/app")? == "unrelated"
         assert listing(temp.path())? == ".app.previous app"
+    }
+}
+
+test "commit and rollback contend on the parent even after exchange" {
+    provide { std.sys.Host, Progress.Silent, Inspector.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let config = test_config(org_repo(), path)
+        config.destination = .Tree { path: path.clone(), files: [Mapping { member: "app", path: "app" }] }
+        let _ = install_version(config, "first")?
+        let staged = verified(config, "app.zip", zipped("second")?)?.stage()?
+        {
+            let replaced = replace(prepare(guard_stage(move staged)?)?)?
+            let blocked: Option<Installed> = try install_version(config, "third")
+            let undo: Option<()> = try rollback(config.destination)
+            let _ = finish(move replaced)?
+            assert blocked.is_none() && undo.is_none()
+        }
+        rollback(config.destination)?
+        assert std.sys.Fs.read_text("$path/app")? == "first" && listing(temp.path())? == "app"
+    }
+}
+
+test "a staged file cannot overwrite a competing install" {
+    provide { std.sys.Host, Progress.Silent, Inspector.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let config = test_config(org_repo(), path)
+        for body in ["one", "two"] {
+            let staged = verified(config, "app", "stale")?.stage()?
+            let result: Option<Installed> = try install(config, body)
+            let commit: Option<Installed> = try Staged.commit(move staged)
+            assert result.is_some() && commit.is_none()
+            assert std.sys.Fs.read_text(path)? == body
+        }
+    }
+}
+
+test "a replaced staging directory is neither committed nor deleted" {
+    provide { std.sys.Host, Progress.Silent, Inspector.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let other = temp.join("unrelated")?
+        std.sys.Fs.make_dir_all("$other/candidate")?
+        std.sys.write_text("$other/candidate/app", "foreign")?
+        let staged = verified(test_config(org_repo(), path), "app", "new")?.stage()?
+        let dir = staged.dir.clone()
+        let swapped = try std.sys.Fs.exchange(dir, other)
+        let result: Option<Installed> = try Staged.commit(move staged)
+        assert swapped.is_ok() && result.is_none() && !std.sys.Fs.exists(path)?
+        assert std.sys.Fs.read_text("$dir/candidate/app")? == "foreign"
+    }
+}
+
+// Simulate an unrelated process replacing a file during a long inspection.
+priv layer ReplacedDuringInspection(move other: str): Inspector needs { std.sys.Fs } {
+    fn inspect(path: str, destination: Destination) fails { std.sys.IoError } {
+        std.sys.Fs.rename(other, destination.path())?
+    }
+}
+
+test "replacement rechecks the live identity after inspection" {
+    provide { std.sys.Host, Progress.Silent } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let other = temp.join("other")?
+        std.sys.write_text(path, "original")?
+        std.sys.write_text(other, "competing")?
+        provide { ReplacedDuringInspection(other.clone()) } {
+            let result: Option<Installed> = try install(test_config(org_repo(), path), "ours")
+            assert result.is_none() && std.sys.Fs.read_text(path)? == "competing"
+            assert listing(temp.path())? == "app"
+        }
     }
 }

@@ -1,5 +1,6 @@
 namespace self_update
 
+@derive(Eq)
 pub struct Asset {
     pub name: str
     pub url: str
@@ -7,6 +8,7 @@ pub struct Asset {
     pub digest: Option<str> = .None
 }
 
+@derive(Eq)
 pub struct Release {
     pub version: str
     pub name: str = ""

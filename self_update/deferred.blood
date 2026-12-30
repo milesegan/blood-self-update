@@ -1,0 +1,57 @@
+namespace self_update
+
+priv fn new_cache(move bytes: Vec<u8>) -> std.sync.Mutex<Option<Vec<u8>>> {
+    std.sync.Mutex.new<Option<Vec<u8>>>(.Some(move bytes))
+}
+
+priv fn drop_cache(move slot: std.sync.Mutex<Option<Vec<u8>>>) {
+    let _ = std.sync.Mutex.into_inner(move slot)
+}
+
+// Fetch borrows its layer. Transfer ownership of the cached body once and
+// forward subsequent requests (including verifier companions) normally.
+priv layer ArchiveCache(move url: str, move bytes: Vec<u8>): Fetch needs { Fetch } {
+    let slot: std.sync.Mutex<Option<Vec<u8>>> = new_cache(move bytes)
+    defer drop_cache(move slot)
+
+    fn get(address: str, accept: Accept, limit: std.NonZeroU64) -> Response fails { ConfigError, FetchError, ReleaseError } {
+        if address == url && accept == .Binary {
+            let body = slot.with { mut data => std.mem.take(mut data) }
+            if move body is .Some(data) { return Response { data: move data } }
+        }
+        Fetch.get(address, accept, limit)?
+    }
+}
+
+/// Cache only the original archive. Always repeat verification on a hit.
+pub fn Plan.download_cached(move plan: Plan) -> Verified needs { Fetch, Verifier, Progress, std.sys.Fs }
+    fails { ConfigError, FetchError, ReleaseError, TrustError, InstallError } {
+    let .Some(seal) = plan.seal else { fail invalid_policy("cache requires an authenticated target") }
+    validate_storage(seal) catch { e => fail .Io { step: "cache", cause: e } }
+    let path = "${seal.state}-${seal.build.digest}.archive"
+    let cached = std.sys.Fs.read_regular_bounded_nofollow(path, seal.build.size) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            let verified = plan.download()?
+            let .Some(binding) = verified.plan.seal else { fail invalid_policy("missing authenticated target") }
+            validate_storage(binding) catch { e => fail .Io { step: "cache", cause: e } }
+            std.sys.Fs.write_atomic(path, verified.data) catch { e => fail .Io { step: "cache", cause: e } }
+            return move verified
+        }
+        e => fail .Io { step: "cache", cause: e }
+    }
+    provide { ArchiveCache(seal.url.clone(), std.bytes.Bytes.into_vec(move cached)) } {
+        plan.download()?
+    }
+}
+
+/// Keep the verified bytes until quit, then inspect the freshly extracted candidate.
+pub fn Verified.install_macos(move verified: Verified) -> Installed needs { std.sys.Fs, Progress, MacNative } fails { Error } {
+    if std.os.target() != .MacOs || !(verified.plan.destination is .Bundle { .. }) {
+        fail .Config(.InvalidConfig { field: "destination", reason: "expected a macOS bundle" })
+    }
+    let version = verified.plan.release().version.clone()
+    let current = verified.plan.current_version.clone()
+    provide { DeveloperID(move version, move current) } {
+        install_checked(move verified)?
+    }
+}

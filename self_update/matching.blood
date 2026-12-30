@@ -54,11 +54,12 @@ priv fn libc_rank(lower: str, libc: Libc) -> Option<u64> {
 }
 
 /// The best matches for the platform. More than one means the names don't settle it.
-priv fn platform_assets(release: Release, p: Platform) -> Vec<Asset> {
+priv fn platform_indices(release: Release, p: Platform) -> Vec<u64> {
     let triple = p.triple()
-    let exact: Vec<Asset> = []
-    let ranked: Vec<Vec<Asset>> = [[], []]
-    for a in release.assets {
+    let exact: Vec<u64> = []
+    let ranked: Vec<Vec<u64>> = [[], []]
+    for index in 0..release.assets.len() {
+        let a = release.assets[index]
         let lower = std.text.ascii_lower_str(a.name)
         if !installable(lower) { continue }
         // An exact triple improves rank only among eligible files.
@@ -68,13 +69,13 @@ priv fn platform_assets(release: Release, p: Platform) -> Vec<Asset> {
         } else { Option<u64>.Some(0) }
         let .Some(i) = rank else { continue }
         if has_word(lower, triple, false) {
-            exact.push(a.clone())
+            exact.push(index)
         } else if names_platform(lower, p) {
-            ranked[i].push(a.clone())
+            ranked[i].push(index)
         }
     }
     if !exact.is_empty() { return exact }
-    if !ranked[0].is_empty() { ranked[0].clone() } else { ranked[1].clone() }
+    ranked.swap_remove(if ranked[0].is_empty() { 1 } else { 0 }) ?? []
 }
 
 priv fn variables(config: Config, release: Release) -> Vec<(str, str)> {
@@ -82,28 +83,31 @@ priv fn variables(config: Config, release: Release) -> Vec<(str, str)> {
 }
 
 /// The one asset to install from `release`, or `.None` when it has nothing for this platform.
-priv fn match_asset(config: Config, release: Release) -> Option<Asset> fails { ConfigError, ReleaseError } {
-    let found: Vec<Asset> = []
+priv fn match_index(config: Config, release: Release) -> Option<u64> fails { ConfigError, ReleaseError } {
+    let found: Vec<u64> = []
     match config.asset {
-        .Auto => found = platform_assets(release, config.platform)
+        .Auto => found = platform_indices(release, config.platform)
         .Named { pattern } => {
             let name = expand(pattern, variables(config, release))?
-            for a in release.assets {
-                if a.name == name { found.push(a.clone()) }
+            for index in 0..release.assets.len() {
+                if release.assets[index].name == name { found.push(index) }
             }
         }
     }
     if found.is_empty() { return .None }
     if found.len() > 1 {
-        fail .AssetAmbiguous { version: release.version.clone(), names: [a.name.clone() for a in found] }
+        fail .AssetAmbiguous { version: release.version.clone(), names: [release.assets[i].name.clone() for i in found] }
     }
-    let asset = found[0].clone()
-    check_asset(asset)?
-    .Some(asset)
+    let _ = checked_target(release.assets[found[0]])?
+    .Some(found[0])
 }
 
-/// Applies to the selected asset and any companions requested by a verifier.
-priv fn check_asset(asset: Asset) fails { ReleaseError } {
+// The borrowed name and URL always come from the same validated asset.
+@derive(Copy)
+priv struct DownloadTarget { asset: view Asset }
+
+priv fn checked_target(asset: Asset) -> DownloadTarget from { asset } fails { ReleaseError } {
     if !safe_name(asset.name) { fail .UnsafeName(asset.name.clone()) }
     if origin(asset.url) is .None { fail .BadListing("${asset.name} has no https address") }
+    DownloadTarget { asset: asset }
 }

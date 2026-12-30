@@ -9,7 +9,7 @@ test "verified extraction" {
     writer.write_entry(tar.Header { path: "dir/app", size: 5 }, "hello", mut bytes)?
     writer.write_entry(tar.Header { path: "docs", size: 3 }, "abc", mut bytes)?
     writer.finish(mut bytes)?
-    let path = member_path("dir/{{ name }}", [("name", "app")])?
+    let path = member_path("dir/{{ name }}", [("name", "app")])?.value
     assert extract("app.txz", xz.compress(bytes), path, 65536)? == std.bytes.of_str("hello")
     let gz = std.compress.gzip.compress(bytes)
     let files = members("app.tgz", gz, ["docs", "dir/app"], 65536)?

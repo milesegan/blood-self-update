@@ -76,7 +76,9 @@ An update goes through these steps, and you can stop, ask or log between any of 
 
 `update(config)` does all three without stopping. Use `verified.stage()` instead of `install` to
 look at the unpacked version first. Consume the result with `Staged.discard(move staged)` or
-`Staged.commit(move staged)?`. Only committing runs the inspector.
+`Staged.commit(move staged)?`. A manual preview retains the verified archive in memory.
+Commit extracts a fresh candidate from those bytes and runs the inspector on that candidate.
+Edits to the preview do not carry over. Direct `install` extracts only once.
 
 `current_version` is the version that is running, and `path` is an absolute path in an existing
 directory. `Platform.host()` assumes GNU on Linux, so set `libc: .Musl` for a musl build. The
@@ -84,6 +86,12 @@ update takes effect at the next launch. `restart(path, args)` replaces the runni
 POSIX exec, keeps the environment and prepends the program name. To limit how often you check,
 `CheckInterval` keeps a timestamp in a file you choose: call `should_check` before checking and
 `record_check` after a successful check.
+
+All commits and rollbacks take a nonblocking lock on the destination’s parent
+directory. Two updates in the same directory can contend even when they replace
+different programs. Retry after a lock error with a fresh check. Commit compares
+the destination’s file identity with the one captured at staging, including absence.
+This detects replacement by another installer, not changes to a file in place.
 
 ## Update the running Developer ID app
 
@@ -100,7 +108,7 @@ missing versions and invalid or non-HTTPS URLs.
 Use that path for `Destination.Bundle` and the running version for
 `Config.current_version`. After selecting a release, call `plan.install_macos()?`
 with the usual fetch, verifier, filesystem and progress providers. It verifies
-the download, takes a nonblocking directory lock and keeps it through staging,
+the download, stages it and takes a nonblocking lock on the parent directory through
 inspection, exchange and backup. Inspection requires the running app's Developer
 ID team and identifier, validates nested code and all architectures, checks
 the selected version and host compatibility, and rereads the installed bundle
@@ -152,9 +160,24 @@ pub fn update_app(executable: str) -> Option<self_update.Installed>
 ## Go back
 
 The replaced version is kept beside the new one, as `.demo.previous` or `.Demo.app.previous`.
-`rollback(destination)` puts it back. It needs only the path, so a new process can call it. One
+`rollback(destination)` puts it back when no supervised trial is pending. For supervised
+installs use `feed.rollback(destination)` with the same private state directory. One
 version is kept, so it works once per update and then fails with `NoBackup`. Set
-`keep_previous: false` to keep none.
+`recovery: .DiscardPrevious` to keep none.
+
+### Migrating existing callers
+
+| Previous API | Current API |
+|---|---|
+| `plan.release.version` | `plan.release().version` |
+| `plan.asset.name` | `plan.asset().name` |
+| `Config.keep_previous: true` | Omit `recovery` or use `.KeepPrevious` |
+| `Config.keep_previous: false` | Set `Config.recovery` to `.DiscardPrevious` |
+| `RuneFeed.supervised: true` | Set `Config.recovery` to `.Supervised` and call `feed.check(config)` |
+
+The accessors borrow the selected metadata. To keep a value after consuming the
+plan, copy just that field first, for example `let name = plan.asset().name.clone()`.
+Ordinary `check` and `choose` reject `.Supervised` because they lack a signed Rune target.
 
 ## Find releases
 
@@ -187,6 +210,119 @@ triple and then for the OS and architecture under their usual aliases. It ignore
 signatures and packages such as `.deb` and `.dmg`, and fails with `AssetAmbiguous` instead of
 guessing between two files. `.Named` also fails with `AssetAmbiguous` if the name occurs
 more than once in the release. macOS files marked only `universal` need `.Named`.
+
+## Use a signed Rune feed
+
+Use a revision containing `RuneFeed` (newer than v0.3.0). The existing grants and
+FFI settings still apply. Use `feed.check(config)` for Rune schema 1 full releases.
+The regular `config.check()` continues to read our separate `releases[]` format.
+
+Set `source` to `.Manifest { url: "https://updates.example.org/latest.json" }` and
+`asset` to `.Named("Demo-{{ version }}.tar.gz")`. For the example below, use the
+running Developer ID app's version and bundle destination with member `Demo.app`.
+Supply a trusted public key out of band. The example expects an Apple silicon
+build. Set the exact Rune target for your distribution, including any libc policy.
+
+- The reader accepts up to 1 MiB of JSON, 64 targets and 16 trusted keys. It
+  checks every target with Ed25519 over Rune's canonical app, artifact, channel,
+  sequence, version, target key, size and SHA-256. Overlap trusted keys during
+  rotation. A malformed or unsigned target rejects the feed. No matching target
+  means no selection. Patches and unsigned rollout instructions are ignored.
+- The URL is unsigned. The selected URL must equal the configured directory
+  plus the expected filename after expansion. Use a trailing slash, no query
+  or fragment, and the usual asset variables. The built-in fetchers apply the
+  same HTTPS redirect and credential rules as other downloads.
+- The signed length and digest are mandatory even with `Verifier.Unverified`.
+  The application’s verifier runs afterward. The archive formats supported by
+  each destination still apply. In particular, bundle installs require TGZ.
+- Provide an existing, trusted, owner-only directory (mode 0700) outside the
+  destination and backup. Keep its absolute path and the installation path
+  stable. Use the same paths in every process. A successful authentication and
+  location check records the highest sequence for this installation, app,
+  artifact, channel and target, including offers skipped by version policy.
+  Reusing a sequence requires identical version, size and digest. Set
+  `minimum_sequence` for a first-use floor. Deleting state loses replay history.
+  Rollback and `.Exact` never lower it. Commit rechecks the record and rejects
+  a destination replaced since the signed check.
+
+### Prepare now and install on quit
+
+`plan.download()` holds verified bytes in memory. `plan.download_cached()` also
+stores the original archive in the state directory for reuse after a fresh signed
+check. Both require a verifier. Cache hits repeat verification. Discard previews
+and extract afresh for installation. The host can remove unused `.archive` files
+between updates. A corrupt cache entry fails verification, so remove that entry
+or use `download()` for a fresh transfer.
+
+```blood
+namespace demo.rune
+
+pub enum Update {
+    Disabled
+    Unwritable
+    Current
+    Ready(self_update.Verified)
+}
+
+/// Run on a worker. Provide Fetch, Progress and a Verifier at the application root.
+pub fn prepare(enabled: bool, state_dir: str, key: [u8; 32], config: self_update.Config) -> Update
+    needs { self_update.Fetch, self_update.Progress, self_update.Verifier, std.sys.Fs }
+    fails { self_update.ConfigError, self_update.FetchError, self_update.ReleaseError,
+        self_update.TrustError, self_update.InstallError } {
+    if !enabled { return .Disabled }
+    let feed = self_update.RuneFeed {
+        app: "demo", artifact: "desktop", channel: "stable", target: "darwin-aarch64"
+        keys: [key], state_dir: state_dir.clone()
+        directory: "https://updates.example.org/v{{ version }}/"
+    }
+    let .Some(plan) = feed.check(config)?.update else { return .Current }
+    if !self_update.can_replace(config.destination) { return .Unwritable }
+    .Ready(plan.download_cached()?)
+}
+
+/// Call only after the app has agreed to quit.
+pub fn on_quit(move update: Update) -> Option<self_update.Installed>
+    needs { std.sys.Fs, self_update.Progress, self_update.MacNative } fails { self_update.Error } {
+    let .Ready(verified) = move update else { return .None }
+    .Some(verified.install_macos()?)
+}
+```
+
+If the user cancels, drop the ready value. No replacement takes place until
+`on_quit`. Use `verified.install()` with an explicit inspector for other destinations.
+`RuneFeed.check` and `Plan.download_cached` add filesystem access and can report
+the five error types listed below. `Verified.install_macos` returns the combined
+`Error` and supplies the same inspector as `Plan.install_macos`.
+
+### Supervise startup
+
+Set `recovery: .Supervised` on `Config` only with a separate launcher that survives
+application failure. This policy keeps a backup and requires an existing installation and atomic
+filesystem exchange even for single files. Use one trusted state directory per
+installation. No process is launched automatically.
+
+1. Have the launcher call `feed.pending(destination)?` before starting the app.
+   This reconciles an interrupted swap or backup. With no pending trial, launch
+   normally. If `restore_failed` is true, stop and request explicit intervention.
+2. For a pending trial, pass its token to that launch only. After initialization,
+   call `feed.confirm(destination, token)?`. The previous version remains available.
+3. On an explicit startup failure, the launcher calls
+   `feed.startup_failed(destination, token)?` to quarantine that version and digest
+   and restore the previous installation. Each failed build stays quarantined
+   independently. A timeout alone is insufficient.
+   If restoration fails, do not loop. Inspect the failure before retrying.
+   A corrected build needs a new digest and higher sequence.
+
+During a trial, a sibling marker such as `.demo.trial-pending` blocks path-only
+rollback and other commits. Leave it in place. For a manual rollback call
+`feed.rollback(destination)?`. It reconciles the private journal and restores the
+immediate predecessor under one lock. If the swap never happened or restoration
+already happened, it finishes cleanup without going back another version.
+With no trial it performs ordinary rollback. Manual rollback does not quarantine
+a build. Use `startup_failed` for an observed startup failure.
+Ambiguous disk state is an error. Recovery covers the journaled replacement
+through startup, not a process killed during download or early extraction.
+The launcher methods need `std.sys.Fs` and fail with `ConfigError` or `InstallError`.
 
 ## Choose what to trust
 
@@ -373,8 +509,8 @@ blood run demo.main
 The tests are offline. On macOS a test uses `codesign` to ad hoc sign a temporary copy of the
 test executable and check matching and mismatched identifiers. No signing identity is needed.
 `demo.main` lists a public project's GitHub releases without installing
-anything. The examples above are [update.blood](examples/update.blood) and
-[bundle.blood](examples/bundle.blood). The library is in `self_update/`. [AGENTS.md](AGENTS.md)
+anything. The examples above are [update.blood](examples/update.blood), [bundle.blood](examples/bundle.blood) and
+[rune.blood](examples/rune.blood). The library is in `self_update/`. [AGENTS.md](AGENTS.md)
 describes the layout and the rules that keep updates safe.
 
 MIT. Upstream attribution is retained in LICENSE.

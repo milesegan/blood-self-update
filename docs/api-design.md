@@ -15,7 +15,7 @@ let config = self_update.Config {
 
 let found = self_update.check(config)?
 let .Some(plan) = found.update else { return }
-// Show plan.release.version and ask, log, or just continue.
+// Show plan.release().version and ask, log, or just continue.
 let done = plan.download()?.install()?
 ```
 
@@ -92,7 +92,7 @@ pub struct Config {
     pub upgrade: Upgrade = Upgrade.Compatible
     pub prereleases: bool = false
     pub asset: AssetName = AssetName.Auto
-    pub keep_previous: bool = true
+    pub recovery: RecoveryPolicy = .KeepPrevious
     pub limits: Limits = Limits {}
 }
 
@@ -249,7 +249,7 @@ to `TrustError.Untrusted` and an I/O failure to `InstallError.Io` with step `"in
 
 The destination is never missing during this. A backup failure in step 4 triggers an attempt to undo the swap. If the undo
 fails too, the verified update stands and `previous` is `.None`. This path and
-`keep_previous: false` both retire any older backup. Retirement moves the backup into
+`recovery: .DiscardPrevious` both retire any older backup. Retirement moves the backup into
 staging for cleanup or removes it in place if the move fails. If the filesystem denies
 both operations, a stale or incomplete backup can remain.
 

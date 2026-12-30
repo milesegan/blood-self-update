@@ -1,0 +1,311 @@
+namespace self_update
+
+// The state directory belongs to the caller. A record never supplies an absolute
+// destination, backup or staging path. All three are derived from trusted inputs.
+@derive(std.Json)
+priv struct Trial {
+    build: Build
+    scope: str
+    parent: str
+    stage: str
+    stage_id: str
+    candidate_id: str
+    previous: str
+    next: str
+    backup: str
+    directory: bool
+}
+
+priv fn failure_path(state: str, build: Build) -> str {
+    let key = scope_hash("${build.version}\0${build.digest}")
+    "$state-$key.failed"
+}
+
+priv fn quarantined(state: str, build: Build) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(bad) = read_build(failure_path(state, build))? else { return false }
+    bad.version == build.version && bad.digest == build.digest
+}
+
+// Path-only callers cannot discover a private state directory. Fence off
+// the live name and its backup until the owner has settled the journal.
+priv fn trial_marker(path: str) -> str { "${parent_of(path)}.${leaf(path)}.trial-pending" }
+
+priv fn require_idle(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let marker = trial_marker(path)
+    if std.sys.Fs.exists(marker)? { fail std.sys.io(.Invalid, marker) }
+}
+
+// The marker is published first and removed last. A crash at either edge
+// can leave just the marker. Only clear that case for the exact disk pair
+// and private directory recorded at that boundary.
+priv fn marker_owner(journal: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    scope_hash("$journal\0${identity(parent_of(journal))?}")
+}
+
+priv fn boundary(path: str, journal: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let owner = marker_owner(journal)?
+    let pair = scope_hash("${identity(path)?}\0${identity(backup_path(path))?}")
+    "$owner-$pair"
+}
+
+// The first durable marker can outlive its process before the journal
+// exists. Bind cleanup to the original parent and private staging directory.
+// The final marker has no staging obligation.
+priv fn clear_boundary(path: str, journal: str, marker: str) needs { std.sys.Fs } fails { std.sys.IoError, InstallError } {
+    let fields = read_record(marker)?.split("\n")
+    if fields[0] != boundary(path, journal)? { fail std.sys.io(.Invalid, marker) }
+    if fields.len() != 1 {
+        if fields.len() != 6 || fields[1] != identity(parent_of(path))? ||
+            !safe_name(fields[2]) || !fields[2].starts_with(".${leaf(path)}.update-") ||
+            fields[3].is_empty() || fields[4].is_empty() || fields[5].is_empty() {
+            fail std.sys.io(.Invalid, marker)
+        }
+        let dir = "${parent_of(path)}${fields[2]}"
+        let ids = StageDirs { stage: fields[3].clone(), candidate: fields[4].clone() }
+        let (staged, root) = observe_stage(dir, "$dir/candidate/${leaf(path)}", ids)?
+        if staged {
+            if !root.is_empty() && root != fields[5] { fail std.sys.io(.Invalid, dir) }
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+    clear_record(marker)?
+}
+
+priv fn finish_trial(path: str, journal: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let marker = trial_marker(path)
+    write_record(marker, boundary(path, journal)?)?
+    clear_record(journal)?
+    clear_record(marker)?
+}
+
+priv fn begin_trial(seal: Seal, path: str, dir: str, root: str, directory: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if seal.before.is_empty() || identity(path)? != seal.before { fail std.sys.io(.Invalid, path) }
+    let trial = Trial {
+        build: seal.build.clone(), scope: leaf(seal.state), parent: identity(parent_of(path))?,
+        stage: leaf(dir), stage_id: identity(dir)?, candidate_id: identity("$dir/candidate")?,
+        previous: seal.before.clone(), next: identity(root)?, backup: identity(backup_path(path))?, directory: directory
+    }
+    if trial.next.is_empty() || trial.previous == trial.next { fail std.sys.io(.Invalid, root) }
+    // A directory sync can fail after a durable write has published its name.
+    // Never unguard a journal that may already be visible.
+    errdefer {
+        if !(std.sys.Fs.exists(seal.journal) ?? true) {
+            let _ = worked(try clear_record(trial_marker(path)))
+        }
+    }
+    let pair = boundary(path, seal.journal)?
+    let stage = "${trial.stage}\n${trial.stage_id}\n${trial.candidate_id}\n${trial.next}"
+    write_record(trial_marker(path), "$pair\n${trial.parent}\n$stage")?
+    write_record(seal.journal, std.json.encode(trial))?
+}
+
+/// Pass token to this particular launch. Only confirm after successful initialization.
+pub struct Pending {
+    pub token: str
+    pub version: str
+    pub digest: str
+    /// A previous explicit failure was recorded but restoration did not complete.
+    pub restore_failed: bool
+}
+
+priv enum Decision { Inspect, Confirm(str), Failed(str), Rollback }
+
+/// Restore the immediate predecessor, reconciling any interrupted trial first.
+/// If the trial never went live or was already restored, only finish cleanup.
+pub fn RuneFeed.rollback(feed: RuneFeed, destination: Destination)
+    needs { std.sys.Fs } fails { ConfigError, InstallError } {
+    let _ = reconcile(feed, destination, .Rollback)?
+}
+
+/// Reconcile interrupted exchanges before launching. No timeout implies failure.
+pub fn RuneFeed.pending(feed: RuneFeed, destination: Destination) -> Option<Pending>
+    needs { std.sys.Fs } fails { ConfigError, InstallError } {
+    reconcile(feed, destination, .Inspect)?
+}
+
+/// Acknowledge a healthy replacement. The backup remains available to manual rollback.
+pub fn RuneFeed.confirm(feed: RuneFeed, destination: Destination, token: str)
+    needs { std.sys.Fs } fails { ConfigError, InstallError } {
+    let _ = reconcile(feed, destination, .Confirm(token.clone()))?
+}
+
+/// A supervisor observed an explicit startup failure. Quarantine before attempting
+/// restoration. If restoration fails, only a new explicit decision can retry it.
+pub fn RuneFeed.startup_failed(feed: RuneFeed, destination: Destination, token: str)
+    needs { std.sys.Fs } fails { ConfigError, InstallError } {
+    let _ = reconcile(feed, destination, .Failed(token.clone()))?
+}
+
+priv fn reconcile(feed: RuneFeed, destination: Destination, decision: Decision) -> Option<Pending>
+    needs { std.sys.Fs } fails { ConfigError, InstallError } {
+    let target = install_path(destination)?
+    validate_state_path(feed.state_dir, target.path)?
+    recover_locked(feed.state_dir, move target, decision) catch {
+        std.sys.IoError { kind, path } => fail .Io { step: "recover", cause: std.sys.IoError { kind, path } }
+        e => fail e
+    }
+}
+
+priv fn clear_record(journal: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove(journal)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_of(journal)))?
+}
+
+priv fn recover_locked(state: str, move target: InstallPath, decision: Decision) -> Option<Pending>
+    needs { std.sys.Fs } fails { std.sys.IoError, InstallError } {
+    let lock = lock_install(move target)?
+    defer unlock(move lock)
+    let path = lock.target.path
+    separate_storage(state, path)?
+    let journal = "$state/${scope_hash(path)}.pending"
+    let marker = trial_marker(path)
+    let marked = std.sys.Fs.exists(marker)?
+    if identity(journal)?.is_empty() {
+        if marked {
+            if !(decision is .Inspect | .Rollback) { fail std.sys.io(.Invalid, marker) }
+            clear_boundary(path, journal, marker)?
+            return .None
+        }
+        if decision is .Rollback {
+            restore(lock)?
+            return .None
+        }
+        if decision is .Inspect { return .None }
+        fail std.sys.io(.Invalid, journal)
+    }
+    let owner = marker_owner(journal)?
+    if !marked || !read_record(marker)?.starts_with("$owner-") { fail std.sys.io(.Invalid, marker) }
+    let raw = read_record(journal)?
+    let t = std.json.decode<Trial>(raw) ?? fail std.sys.io(.Invalid, journal)
+    let text = std.json.encode(t)
+    if text != raw || !safe_name(t.stage) || !t.stage.starts_with(".${leaf(path)}.update-") ||
+        t.scope.len() != 64 || !std.enc.is_lower_hex(t.scope) || t.parent != identity(parent_of(path))? ||
+        t.directory != lock.target.directory || t.previous.is_empty() || t.next.is_empty() || t.previous == t.next {
+        fail std.sys.io(.Invalid, journal)
+    }
+    let token = scope_hash(text)
+    let record = "$state/${t.scope}"
+    let backup = backup_path(path)
+    let dir = "${parent_of(path)}${t.stage}"
+    let root = "$dir/candidate/${leaf(path)}"
+    let snapshot = observe_trial(lock, t, dir, root, backup)?
+    let failed = snapshot.live == .New && quarantined(record, t.build)?
+    let action = decide_recovery(snapshot, decision, token, failed)
+    match action {
+        .Refuse => fail std.sys.io(.Invalid, journal)
+        .Cleanup { retire } => {
+            if retire { std.sys.Fs.remove_tree(backup)? }
+            if snapshot.staged { std.sys.Fs.remove_tree(dir)? }
+            sync_parent(path)
+        }
+        .Active { publish, outcome } => {
+            if publish { keep_as(root, backup, snapshot.backup != .Missing)? }
+            if snapshot.staged { std.sys.Fs.remove_tree(dir)? }
+            sync_parent(path)
+            match outcome {
+                .Await => return .Some(Pending {
+                    token: token, version: t.build.version.clone(), digest: t.build.digest.clone(), restore_failed: failed
+                })
+                .Confirm => ()
+                .Restore { quarantine } => {
+                    if quarantine { write_record(failure_path(record, t.build), std.json.encode(t.build))? }
+                    std.sys.Fs.exchange(backup, path)?
+                    std.sys.Fs.remove_tree(backup)?
+                    sync_parent(path)
+                }
+            }
+        }
+    }
+    finish_trial(path, journal)?
+    .None
+}
+
+// Compare disk identities once, while locked. Decisions below depend only on
+// the positions of these generations, never on filenames supplied by a feed.
+@derive(Copy, Eq)
+priv enum Generation { Missing, Earlier, Old, New, Unknown }
+
+@derive(Copy)
+priv struct RecoverySnapshot {
+    live: Generation
+    backup: Generation
+    scratch: Generation
+    staged: bool
+}
+
+priv fn generation(t: Trial, id: str) -> Generation {
+    if id.is_empty() { .Missing }
+    else if id == t.previous { .Old }
+    else if id == t.next { .New }
+    else if id == t.backup { .Earlier }
+    else { .Unknown }
+}
+
+priv struct StageDirs { stage: str, candidate: str }
+
+// A previous cleanup may have removed some of the stage. Never follow
+// a substituted directory to look for its children.
+priv fn observe_stage(dir: str, root: str, ids: StageDirs) -> (bool, str)
+    needs { std.sys.Fs } fails { std.sys.IoError, InstallError } {
+    let id = identity(dir)?
+    if id.is_empty() { return (false, "") }
+    if id != ids.stage { fail std.sys.io(.Invalid, dir) }
+    let _ = checked_stat(dir, true)?
+    let candidate = "$dir/candidate"
+    let inner = identity(candidate)?
+    if inner.is_empty() { return (true, "") }
+    if inner != ids.candidate { fail std.sys.io(.Invalid, candidate) }
+    let _ = checked_stat(candidate, true)?
+    (true, identity(root)?)
+}
+
+priv fn observe_trial(lock: InstallLock, t: Trial, dir: str, root: str, backup: str) -> RecoverySnapshot
+    needs { std.sys.Fs } fails { std.sys.IoError, InstallError } {
+    let path = lock.target.path
+    let ids = StageDirs { stage: t.stage_id.clone(), candidate: t.candidate_id.clone() }
+    let (staged, id) = observe_stage(dir, root, ids)?
+    let scratch = generation(t, id)
+    let _ = checked_stat(path, t.directory)?
+    let live = generation(t, identity(path)?)
+    let prior = generation(t, identity(backup)?)
+    // Before exchange a hard-linked backup already has the live identity.
+    // Once the new build is live that same link is a published predecessor.
+    if live == .Old && prior == .Old && t.backup == t.previous { prior = .Earlier }
+    if prior != .Missing { let _ = checked_stat(backup, t.directory)? }
+    RecoverySnapshot { live: live, backup: prior, scratch: scratch, staged: staged }
+}
+
+@derive(Copy, Eq)
+priv enum LaunchOutcome { Await, Confirm, Restore { quarantine: bool } }
+
+@derive(Copy, Eq)
+priv enum RecoveryAction {
+    Refuse
+    Cleanup { retire: bool }
+    Active { publish: bool, outcome: LaunchOutcome }
+}
+
+// Pure and exhaustive. A refused decision must precede even backup publication.
+priv fn decide_recovery(s: RecoverySnapshot, decision: Decision, token: str, failed: bool) -> RecoveryAction {
+    if s.scratch == .Unknown || s.backup == .Unknown { return .Refuse }
+    if s.live == .Old {
+        if !(decision is .Inspect | .Rollback) { return .Refuse }
+        return match s.backup {
+            .New => .Cleanup(true)
+            .Earlier | .Missing => .Cleanup(false)
+            _ => .Refuse
+        }
+    }
+    if s.live != .New { return .Refuse }
+    let publish = s.backup != .Old
+    if publish && (!s.staged || s.scratch != .Old || !(s.backup is .Missing | .Earlier)) { return .Refuse }
+    let outcome: LaunchOutcome = match decision {
+        .Inspect => .Await
+        .Confirm(given) if given == token && !failed => .Confirm
+        .Failed(given) if given == token => .Restore(true)
+        .Rollback => .Restore(false)
+        _ => return .Refuse
+    }
+    .Active { publish: publish, outcome: outcome }
+}

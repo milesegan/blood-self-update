@@ -1,0 +1,280 @@
+namespace self_update
+
+/// Trusted settings for a schema 1 Rune feed. The config supplies a Manifest URL
+/// and a Named asset. The directory template includes its trailing slash.
+pub struct RuneFeed {
+    pub app: str
+    pub artifact: str
+    pub channel: str
+    pub target: str
+    pub keys: Vec<[u8; 32]>
+    pub directory: str
+    pub state_dir: str
+    pub minimum_sequence: u64 = 0
+}
+
+@derive(std.Json, Eq)
+priv struct Build {
+    sequence: u64
+    version: str
+    size: u64
+    digest: str
+}
+
+// Keep the canonical hex spelling in the persisted record and the decoded
+// fixed-width digest in the authenticated plan.
+@derive(Copy)
+priv struct Sha256Digest { bytes: [u8; 32] }
+
+priv fn parse_sha256(hex: str) -> Option<Sha256Digest> {
+    if hex.len() != 64 { return .None }
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        let high = std.enc.hex_nibble(hex.byte(2 * i))?
+        let low = std.enc.hex_nibble(hex.byte(2 * i + 1))?
+        bytes[i] = (high << 4) | low
+    }
+    .Some(Sha256Digest { bytes: bytes })
+}
+
+priv struct Offer {
+    digest: Sha256Digest
+    build: Build
+    url: str
+}
+
+priv fn invalid_feed(reason: str) -> TrustError {
+    .Untrusted { asset: "Rune feed", why: .Rejected(reason.clone()) }
+}
+
+priv fn unique_fields(node: std.json.DocNode) fails { TrustError } {
+    if node.is_object() {
+        let keys = Set.new<str>()
+        let fields = node.fields()
+        while fields.next(node) is .Some(f) {
+            if !keys.insert(f.key_str()) { fail invalid_feed("duplicate field") }
+            unique_fields(f.value)?
+        }
+    } else if node.is_array() {
+        let items = node.elems()
+        while items.next(node) is .Some(item) { unique_fields(item)? }
+    }
+}
+
+priv fn field_text(node: std.json.DocNode, name: str) -> str fails { TrustError } {
+    let field = node.get(name) ?? fail invalid_feed("missing $name")
+    let value = field.as_str() ?? fail invalid_feed("expected text for $name")
+    if value.is_empty() || !clean(value) || value.len() > 4096 { fail invalid_feed("invalid $name") }
+    value
+}
+
+priv fn field_number(node: std.json.DocNode, name: str) -> u64 fails { TrustError } {
+    let field = node.get(name) ?? fail invalid_feed("missing $name")
+    field.as_u64() ?? fail invalid_feed("invalid $name")
+}
+
+priv fn target_message(feed: RuneFeed, target: str, b: Build) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for part in ["rune-update-v1", "target", feed.app.clone(), feed.artifact.clone(), feed.channel.clone(),
+        "${b.sequence}", b.version.clone(), target.clone(), "${b.size}", "sha256:${b.digest}"] {
+        out.push_str(part)
+        out.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn authenticate(feed: RuneFeed, target: str, build: Build, encoded: str) fails { TrustError } {
+    let sig = std.enc.base64_decode_vec(encoded, .Standard) ?? fail invalid_feed("invalid signature encoding")
+    if sig.len() != 64 || std.enc.base64_str(sig, .Standard) != encoded { fail invalid_feed("invalid signature length or encoding") }
+    let message = target_message(feed, target, build)
+    for key in feed.keys {
+        if std.crypto.ed25519_verify_bytes(key, message, sig) is .Valid { return }
+    }
+    fail invalid_feed("target signature mismatch")
+}
+
+priv const FEED_LIMIT: std.NonZeroU64 = 1_048_576
+
+priv fn parse_rune(feed: RuneFeed, raw: [u8]) -> Option<Offer> fails { TrustError } {
+    if raw.len > FEED_LIMIT { fail invalid_feed("manifest too large") }
+    let text = std.text.from_utf8_slice(raw) ?? fail invalid_feed("invalid UTF-8")
+    let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 12, surrogates: .Reject }) ?? fail invalid_feed("invalid JSON")
+    let root = doc.root()
+    unique_fields(root)?
+    if field_number(root, "schema")? != 1 || field_text(root, "app")? != feed.app ||
+        field_text(root, "artifact")? != feed.artifact || field_text(root, "channel")? != feed.channel {
+        fail invalid_feed("unexpected schema or identity")
+    }
+    let sequence = field_number(root, "sequence")?
+    let release = root.get("release") ?? fail invalid_feed("missing release")
+    let version = field_text(release, "version")?
+    let _ = semver.Version.parse(version) ?? fail invalid_feed("invalid version")
+    let targets = release.get("targets") ?? fail invalid_feed("missing targets")
+    if !targets.is_object() || targets.len() == 0 || targets.len() > 64 { fail invalid_feed("invalid target count") }
+    let entries = targets.fields()
+    let selected: Option<Offer> = .None
+    while entries.next(targets) is .Some(entry) {
+        let key = entry.key_str()
+        if !safe_name(key) || key.len() > 255 { fail invalid_feed("invalid target key") }
+        let node = entry.value
+        let digest = std.text.ascii_lower_str(field_text(node, "sha256")?)
+        let size = field_number(node, "size")?
+        let decoded = parse_sha256(digest) ?? fail invalid_feed("invalid digest")
+        if size == 0 { fail invalid_feed("invalid size") }
+        let build = Build { sequence: sequence, version: version.clone(), size: size, digest: digest }
+        authenticate(feed, key, build, field_text(node, "signature")?)?
+        let url = field_text(node, "url")?
+        if !valid_feed(url) { fail invalid_feed("invalid payload URL") }
+        if key == feed.target { selected = .Some(Offer { build: build, url: url, digest: decoded }) }
+    }
+    selected
+}
+
+priv struct Seal {
+    digest: Sha256Digest
+    build: Build
+    url: str
+    name: str
+    state: str
+    state_id: str
+    before: str
+    journal: str
+}
+
+priv fn invalid_policy(reason: str) -> ConfigError { .InvalidConfig { field: "RuneFeed", reason: reason.clone() } }
+
+priv fn validate_policy(feed: RuneFeed, config: Config) -> (str, InstallPath) fails { ConfigError } {
+    let .Manifest { url } = config.source else { fail invalid_policy("requires a manifest URL") }
+    if !valid_feed(url) || !(config.asset is .Named { .. }) { fail invalid_policy("expected HTTPS and a named asset") }
+    if feed.keys.is_empty() || feed.keys.len() > 16 { fail invalid_policy("expected 1 to 16 trusted keys") }
+    for part in [feed.app.clone(), feed.artifact.clone(), feed.channel.clone(), feed.target.clone()] {
+        if !safe_name(part) { fail invalid_policy("invalid identity") }
+    }
+    let target = install_path(config.destination)?
+    validate_state_path(feed.state_dir, target.path)?
+    (url.clone(), move target)
+}
+
+priv fn validate_state_path(dir: str, path: str) fails { ConfigError } {
+    if !dir.starts_with("/") || !safe_member(dir[1..]) || !safe_member(path[1..]) ||
+        dir == path || dir.starts_with("$path/") ||
+        dir == backup_path(path) || dir.starts_with("${backup_path(path)}/") {
+        fail invalid_policy("use a separate absolute private state directory")
+    }
+}
+
+priv fn private_directory(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(dir)?
+    if info.kind != .Dir || (info.mode.to_u32() & 63) != 0 { fail std.sys.io(.Invalid, dir) }
+}
+
+// Walk physical ancestors as well as checking the configured spelling. This
+// catches symlinked parents and case aliases on case-insensitive volumes.
+priv fn separate_storage(dir: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_directory(dir)?
+    let live = identity(path)?
+    let previous = identity(backup_path(path))?
+    let ancestor = std.sys.Fs.resolve(dir)?
+    loop {
+        let id = identity(ancestor)?
+        if id.is_empty() || id == live || id == previous { fail std.sys.io(.Invalid, dir) }
+        let parent = parent_of(ancestor)
+        if parent.len() <= 1 { break }
+        ancestor = parent[..parent.len() - 1].clone()
+    }
+}
+
+priv fn rune_asset(feed: RuneFeed, config: Config, offer: Offer) -> Asset fails { ConfigError, ReleaseError } {
+    let .Named { pattern } = config.asset else { fail invalid_policy("missing name") }
+    let vars = variables(config, Release { version: offer.build.version.clone() })
+    let name = expand(pattern, vars)?
+    let directory = expand(feed.directory, vars)?
+    if !safe_name(name) || name.contains("%") || !directory.ends_with("/") || offer.url != "$directory$name" ||
+        offer.url.contains("?") || offer.url.contains("#") { fail .BadListing("unexpected Rune payload location") }
+    if offer.build.size > config.limits.download { fail .TooLarge { what: "the download", limit: config.limits.download } }
+    Asset { name: name, url: offer.url.clone(), digest: .Some("sha256:${offer.build.digest}") }
+}
+
+// Detect torn or corrupted local records, including changes that leave valid
+// JSON. The directory itself must be trusted. This is not a MAC.
+priv fn write_record(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable(path, "${scope_hash(text)}\n$text", .Stable)?
+}
+
+priv fn read_record(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 32768)?
+    let value = bytes.to_str() ?? fail std.sys.io(.Invalid, path)
+    if value.len() <= 65 || value.byte(64) != 10 { fail std.sys.io(.Invalid, path) }
+    let text = value[65..].clone()
+    if scope_hash(text) != value[..64] { fail std.sys.io(.Invalid, path) }
+    text
+}
+
+priv fn read_build(path: str) -> Option<Build> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if identity(path)?.is_empty() { return .None }
+    let text = read_record(path)?
+    let build = std.json.decode<Build>(text) ?? fail std.sys.io(.Invalid, path)
+    if build.size == 0 || build.digest.len() != 64 || !std.enc.is_lower_hex(build.digest) ||
+        !(try semver.Version.parse(build.version)).is_ok() || std.json.encode(build) != text {
+        fail std.sys.io(.Invalid, path)
+    }
+    .Some(move build)
+}
+
+priv fn validate_storage(s: Seal) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = parent_of(s.state)
+    let path = dir[..dir.len() - 1].clone()
+    private_directory(path)?
+    if identity(path)? != s.state_id { fail std.sys.io(.Invalid, path) }
+}
+
+priv fn scope_hash(scope: str) -> str { std.enc.hex_32(std.crypto.sha256(scope)) }
+
+// Checks and commits use the same stable lock. Never hold it over network I/O.
+priv fn checkpoint(feed: RuneFeed, move target: InstallPath, recovery: RecoveryPolicy, offer: Offer, name: str) -> Option<Seal>
+    needs { std.sys.Fs } fails { std.sys.IoError, TrustError } {
+    let lock = lock_install(move target)?
+    defer unlock(move lock)
+    let path = lock.target.path
+    separate_storage(feed.state_dir, path)?
+    let before = identity(path)?
+    if recovery == .Supervised && before.is_empty() { fail invalid_feed("supervision requires an existing installation") }
+    let scope = scope_hash("$path\0${feed.app}\0${feed.artifact}\0${feed.channel}\0${feed.target}")
+    let state = "${feed.state_dir}/$scope"
+    let b = offer.build
+    if b.sequence < feed.minimum_sequence { fail invalid_feed("below minimum sequence") }
+    let prior = read_build(state)?
+    if prior is .Some(old) {
+        if b.sequence < old.sequence { fail invalid_feed("replayed release") }
+        if b.sequence == old.sequence && b != old { fail invalid_feed("conflicting release at same sequence") }
+    }
+    if prior != .Some(b.clone()) { write_record(state, std.json.encode(b))? }
+    if quarantined(state, b)? { return .None }
+    .Some(Seal {
+        digest: offer.digest, build: b.clone(), url: offer.url.clone(), name: name.clone(), state: state, state_id: identity(feed.state_dir)?,
+        before: before, journal: "${feed.state_dir}/${scope_hash(path)}.pending"
+    })
+}
+
+/// Fetch a Rune manifest and authenticate its full targets before applying config's SemVer policy.
+pub fn RuneFeed.check(feed: RuneFeed, config: Config) -> Check needs { Fetch, Progress, std.sys.Fs }
+    fails { ConfigError, ReleaseError, FetchError, TrustError, InstallError } {
+    let (url, target) = validate_policy(feed, config)?
+    Progress.report(.Checking)
+    let response = Fetch.get(url, .Listing, FEED_LIMIT)?
+    let result = Check { update: .None }
+    if parse_rune(feed, response.data)? is .Some(offer) {
+        let asset = rune_asset(feed, config, offer)?
+        let seal = checkpoint(feed, move target, config.recovery, offer, asset.name) catch {
+            std.sys.IoError { kind, path } => fail .Io { step: "checkpoint", cause: std.sys.IoError { kind, path } }
+            e => fail e
+        }
+        if seal.is_some() {
+            let release = Release { version: offer.build.version.clone(), assets: [move asset] }
+            result = choose_owned(config, Listing { releases: [move release] }, move seal)?
+        }
+    }
+    if result.update is .Some(p) { Progress.report(.Available(p.release().version.clone())) }
+    else { Progress.report(.NoUpdate(false)) }
+    result
+}

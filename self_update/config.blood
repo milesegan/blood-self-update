@@ -80,6 +80,13 @@ pub fn Destination.path(d: Destination) -> str {
 
 priv fn bad_destination(reason: str) -> ConfigError { .InvalidConfig { field: "destination", reason: reason.clone() } }
 
+priv struct InstallPath { path: str, directory: bool }
+
+priv fn install_path(destination: Destination) -> InstallPath fails { ConfigError } {
+    check_destination(destination)?
+    InstallPath { path: destination.path(), directory: !(destination is .File { .. }) }
+}
+
 /// Finds mistakes that need no disk access, so they show up before a download.
 priv fn check_destination(d: Destination) fails { ConfigError } {
     let path = d.path()
@@ -122,6 +129,10 @@ pub struct Limits {
     pub pages: std.NonZeroU64 = 32
 }
 
+/// Supervised installs keep the previous version until the launcher settles the trial.
+@derive(Copy, Eq, Show)
+pub enum RecoveryPolicy { KeepPrevious, DiscardPrevious, Supervised }
+
 pub struct Config {
     /// The program's name in archives, patterns and S3 keys.
     pub name: str
@@ -133,6 +144,5 @@ pub struct Config {
     pub prereleases: bool = false
     pub asset: AssetName = AssetName.Auto
     pub limits: Limits = Limits {}
-    /// Keeps the replaced version beside the new one, for `rollback`.
-    pub keep_previous: bool = true
+    pub recovery: RecoveryPolicy = .KeepPrevious
 }

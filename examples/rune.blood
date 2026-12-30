@@ -1,0 +1,31 @@
+namespace demo.rune
+
+pub enum Update {
+    Disabled
+    Unwritable
+    Current
+    Ready(self_update.Verified)
+}
+
+/// Run on a worker. Provide Fetch, Progress and a Verifier at the application root.
+pub fn prepare(enabled: bool, state_dir: str, key: [u8; 32], config: self_update.Config) -> Update
+    needs { self_update.Fetch, self_update.Progress, self_update.Verifier, std.sys.Fs }
+    fails { self_update.ConfigError, self_update.FetchError, self_update.ReleaseError,
+        self_update.TrustError, self_update.InstallError } {
+    if !enabled { return .Disabled }
+    let feed = self_update.RuneFeed {
+        app: "demo", artifact: "desktop", channel: "stable", target: "darwin-aarch64"
+        keys: [key], state_dir: state_dir.clone()
+        directory: "https://updates.example.org/v{{ version }}/"
+    }
+    let .Some(plan) = feed.check(config)?.update else { return .Current }
+    if !self_update.can_replace(config.destination) { return .Unwritable }
+    .Ready(plan.download_cached()?)
+}
+
+/// Call only after the app has agreed to quit.
+pub fn on_quit(move update: Update) -> Option<self_update.Installed>
+    needs { std.sys.Fs, self_update.Progress, self_update.MacNative } fails { self_update.Error } {
+    let .Ready(verified) = move update else { return .None }
+    .Some(verified.install_macos()?)
+}

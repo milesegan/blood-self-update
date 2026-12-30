@@ -19,7 +19,7 @@ priv fn release(version: str) -> Release { Release { version: version.clone(), a
 /// The version chosen from `releases`, then each skipped one with its reason.
 priv fn chosen(releases: Vec<Release>, config: Config) -> str fails { ConfigError, ReleaseError } {
     let found = choose(config, Listing { releases: releases.clone() })?
-    let text = if found.update is .Some(plan) { plan.release.version.clone() } else { "none" }
+    let text = if found.update is .Some(plan) { plan.release().version.clone() } else { "none" }
     for s in found.skipped {
         let why = match s.why {
             .Major => "major"
@@ -31,11 +31,20 @@ priv fn chosen(releases: Vec<Release>, config: Config) -> str fails { ConfigErro
     text
 }
 
-priv fn names(found: Vec<Asset>) -> str { std.text.join([a.name.clone() for a in found], " ") }
+priv fn match_asset(config: Config, release: Release) -> Option<Asset> fails { ConfigError, ReleaseError } {
+    let .Some(i) = match_index(config, release)? else { return .None }
+    .Some(release.assets[i].clone())
+}
+
+priv fn plan_for(config: Config, move release: Release, move asset: Asset) -> Plan fails { ConfigError, ReleaseError } {
+    release.assets = [move asset]
+    make_plan(config, move release, 0, .None)?
+}
 
 /// The names left of a space-separated list.
 priv fn matched(list: str, platform: Platform) -> str {
-    names(platform_assets(Release { version: "1.0.0", assets: [asset(name) for name in list.split(" ")] }, platform))
+    let r = Release { version: "1.0.0", assets: [asset(name) for name in list.split(" ")] }
+    std.text.join([r.assets[i].name.clone() for i in platform_indices(r, platform)], " ")
 }
 
 test "compatible versions" {
@@ -198,3 +207,5 @@ test "errors read as one line without URLs or unsafe names" {
     assert "$trust" == "app failed verification: the checksum or signature is wrong"
     assert "$unsafe" == "unsafe file name"
 }
+
+priv fn names(found: Vec<Asset>) -> str { std.text.join([a.name.clone() for a in found], " ") }

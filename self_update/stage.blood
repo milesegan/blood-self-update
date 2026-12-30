@@ -8,8 +8,11 @@ pub linear struct Staged {
     /// Holds everything below and is removed at the end.
     priv dir: str
     priv root: str
+    priv seal: Option<Seal>
+    priv owned: StageIdentity
+    priv preview: Option<Verified> = .None
     priv destination: Destination
-    priv keep_previous: bool
+    priv recovery: RecoveryPolicy
     priv asset: str
     priv version: str
 }
@@ -20,6 +23,14 @@ pub fn Staged.path(s: Staged) -> str { s.root.clone() }
 
 /// Unpacks the update beside the destination.
 pub fn Verified.stage(move v: Verified) -> Staged needs { std.sys.Fs, Progress } fails { ReleaseError, InstallError } {
+    let staged = stage_verified(v)?
+    // The caller can run or modify the preview. Commit always extracts
+    // a private installation candidate from the original verified bytes.
+    staged.preview = .Some(move v)
+    move staged
+}
+
+priv fn stage_verified(v: Verified) -> Staged needs { std.sys.Fs, Progress } fails { ReleaseError, InstallError } {
     Progress.report(.Staging)
     try { unpack(v.plan, v.data)? } catch {
         std.sys.IoError { kind, path } => fail .Io { step: "stage", cause: std.sys.IoError { kind: kind, path: path } }
@@ -29,14 +40,16 @@ pub fn Verified.stage(move v: Verified) -> Staged needs { std.sys.Fs, Progress }
 
 priv fn unpack(plan: Plan, data: Vec<u8>) -> Staged needs { std.sys.Fs }
     fails { ReleaseError, InstallError, std.sys.IoError } {
-    let destination = plan.config.destination.clone()
-    let limit = plan.config.limits.unpacked
-    let asset = plan.asset.name.clone()
+    let destination = plan.destination.clone()
+    let limit = plan.limits.unpacked
+    let asset = plan.asset().name.clone()
     let path = destination.path()
+    let before = identity(path)?
+    let parent = identity(parent_of(path))?
     // Read what fits in memory first, so a bad archive never reaches the disk.
     let payloads: Vec<Vec<u8>> = match destination {
         .File { executable, .. } => {
-            let bytes = extract(asset, data, plan.member, limit)?
+            let bytes = extract(asset, data, (plan.member ?? fail bad_archive(asset, "missing member")).value, limit)?
             if executable && bytes.is_empty() { fail bad_archive(asset, "the program is empty") }
             [bytes]
         }
@@ -61,12 +74,15 @@ priv fn unpack(plan: Plan, data: Vec<u8>) -> Staged needs { std.sys.Fs }
         }
         .Bundle { .. } => {
             make_dirs(root)?
-            unpack_bundle(asset, root, data, plan.member, limit, BUNDLE_CHUNK)?
+            unpack_bundle(asset, root, data, (plan.member ?? fail bad_archive(asset, "missing member")).value, limit, BUNDLE_CHUNK)?
         }
     }
+    let owned = StageIdentity {
+        before: before, parent: parent, dir: identity(dir)?, candidate: identity(candidate)?, root: identity(root)?
+    }
     Staged {
-        dir: dir, root: root, destination: move destination, asset: asset
-        keep_previous: plan.config.keep_previous, version: plan.release.version.clone()
+        seal: plan.seal.clone(), owned: owned, dir: dir, root: root, destination: move destination, asset: asset
+        recovery: plan.recovery, version: plan.release().version.clone()
     }
 }
 
@@ -91,99 +107,177 @@ priv fn file_mode(path: str, executable: bool) -> u32 needs { std.sys.Fs } fails
 /// restored, the update stands and `previous` is `.None`. A running program keeps its open files.
 pub fn Staged.commit(move s: Staged) -> Installed needs { std.sys.Fs, Inspector, Progress }
     fails { TrustError, InstallError } {
-    let prepared = prepare(move s)?
+    let prepared = prepare(guard_stage(move s)?)?
     Progress.report(.Installing)
     let done = try {
         let replaced = replace(move prepared)?
         finish(move replaced)?
     } catch {
-        std.sys.IoError { kind, path } => fail .Io { step: "install", cause: std.sys.IoError { kind: kind, path: path } }
+        std.sys.IoError { kind, path } => fail .Io { step: "install", cause: std.sys.IoError { kind, path } }
         e => fail e
     }
-    // Observers may restart the program as soon as they see Installed.
+    // Observers may immediately restart or roll back. finish has released the lock.
     Progress.report(.Installed(done.version.clone()))
     done
 }
 
+priv fn fresh_candidate(move s: Staged) -> Staged needs { std.sys.Fs } fails { TrustError, InstallError } {
+    if s.preview.is_none() { return move s }
+    let Staged { dir, preview, owned, seal: _, root: _, destination: _, recovery: _, version: _, asset } = move s
+    discard_owned(dir, owned)
+    let verified = preview ?? fail .Untrusted { asset: asset.clone(), why: .Missing }
+    let fresh = unpack(verified.plan, verified.data) catch {
+        std.sys.IoError { kind, path } => fail .Io { step: "restage", cause: std.sys.IoError { kind, path } }
+        InstallError.Io { step, cause } => fail .Io { step, cause }
+        InstallError.WrongKind { path, directory } => fail .WrongKind { path, directory }
+        InstallError.NoBackup { path } => fail .NoBackup(path)
+        e => {
+            // Unpacking the same bytes already succeeded in stage().
+            fail .Untrusted { asset: asset, why: .Rejected("could not reproduce the preview: $e") }
+        }
+    }
+    if fresh.owned.before != owned.before || fresh.owned.parent != owned.parent {
+        Staged.discard(move fresh)
+        fail .Io { step: "restage", cause: std.sys.io(.Invalid, dir) }
+    }
+    move fresh
+}
+
+priv struct StageIdentity {
+    before: str
+    parent: str
+    dir: str
+    candidate: str
+    root: str
+}
+
+// A moved parent or reused scratch name no longer belongs to this transaction.
+priv fn discard_owned(dir: str, owned: StageIdentity) needs { std.sys.Fs } {
+    if (identity(parent_of(dir)) ?? "") == owned.parent && (identity(dir) ?? "") == owned.dir && !owned.dir.is_empty() {
+        remove_quiet(dir)
+    }
+}
+
 /// Removes the staged version and leaves the installed one alone.
 pub fn Staged.discard(move s: Staged) needs { std.sys.Fs } {
-    let Staged { dir, root: _, destination: _, keep_previous: _, version: _, asset: _ } = move s
-    remove_quiet(dir)
+    let Staged { dir, seal: _, owned, preview: _, root: _, destination: _, recovery: _, version: _, asset: _ } = move s
+    discard_owned(dir, owned)
 }
 
 // Each phase owns the staging directory until it hands it to the next phase.
 // Only a successful inspection can produce a Prepared replacement.
-priv linear struct Prepared {
-    priv dir: str
-    priv root: str
-    priv path: str
-    priv version: str
-    priv is_dir: bool
-    priv keep: bool
+priv linear struct LockedStage {
+    priv lock: InstallLock
+    priv staged: Staged
 }
 
-priv fn prepare(move s: Staged) -> Prepared needs { std.sys.Fs, Inspector, Progress }
+priv linear struct Prepared {
+    priv lock: InstallLock
+    priv owned: StageIdentity
+    priv seal: Option<Seal>
+    priv dir: str
+    priv root: str
+    priv version: str
+    priv recovery: RecoveryPolicy
+}
+
+priv fn prepare(move locked: LockedStage) -> Prepared needs { std.sys.Fs, Inspector, Progress }
     fails { TrustError, InstallError } {
-    let Staged { dir, root, destination, keep_previous, version, asset } = move s
-    errdefer remove_quiet(dir)
+    let LockedStage { lock, staged } = move locked
+    errdefer unlock(move lock)
+    let s = fresh_candidate(move staged)?
+    let Staged { dir, seal, owned, preview: _, root, destination, recovery, version, asset } = move s
+    errdefer discard_owned(dir, owned)
     Progress.report(.Inspecting)
     Inspector.inspect(root, destination) catch {
         std.sys.IoError { kind, path } => fail .Io { step: "inspect", cause: std.sys.IoError { kind: kind, path: path } }
         why => fail .Untrusted { asset: asset, why: why }
     }
     Prepared {
-        dir: dir, root: root, path: destination.path(), version: version
-        is_dir: !(destination is .File { .. }), keep: keep_previous
+        lock: move lock, owned: owned, seal: move seal, dir: dir, root: root, version: version, recovery: recovery
     }
 }
 
 priv enum BackupAction {
     None
     Retire
-    Publish { old: str, is_dir: bool, had_backup: bool }
+    Publish { old: str, exchange: bool, had_backup: bool }
 }
 
 // The live path has changed. The only remaining obligation is to settle rollback.
 priv linear struct Replaced {
+    priv lock: InstallLock
     priv dir: str
-    priv path: str
     priv version: str
+    priv journal: Option<str> = .None
     priv action: BackupAction
 }
 
 priv fn replace(move prepared: Prepared) -> Replaced needs { std.sys.Fs } fails { InstallError, std.sys.IoError } {
-    let Prepared { dir, root, path, version, is_dir, keep } = move prepared
-    errdefer remove_quiet(dir)
+    let Prepared { lock, owned, seal, dir, root, version, recovery } = move prepared
+    errdefer unlock(move lock)
+    let path = lock.target.path
+    let is_dir = lock.target.directory
+    errdefer discard_owned(dir, owned)
+    validate_stage(owned, path, dir, root, seal)?
     let backup = backup_path(path)
     let had_backup = std.sys.Fs.exists(backup)?
     if had_backup { let _ = checked_stat(backup, is_dir)? }
     let exists = std.sys.Fs.exists(path)?
     if exists { let _ = checked_stat(path, is_dir)? }
-    let action: BackupAction = if exists && keep {
+    // A supervised swap leaves the old identity at the candidate path even
+    // for a single file. Recovery can distinguish both sides of the exchange.
+    if seal is .Some(s) {
+        if recovery == .Supervised {
+            begin_trial(s, path, dir, root, is_dir)?
+            std.sys.Fs.exchange(root, path) catch {
+                e => {
+                    let _ = worked(try finish_trial(path, s.journal))
+                    fail e
+                }
+            }
+            return Replaced {
+                dir: dir, lock: move lock, version: version,
+                journal: .Some(s.journal.clone()), action: .Publish { old: root, exchange: true, had_backup: had_backup }
+            }
+        }
+    }
+    let action: BackupAction = if exists && recovery != .DiscardPrevious {
         let old = if is_dir { root.clone() } else { std.path.join(dir, "old") }
         if !is_dir { second_name(path, old)? }
-        .Publish { old: old, is_dir: is_dir, had_backup: had_backup }
+        .Publish { old: old, exchange: is_dir, had_backup: had_backup }
     } else if had_backup { .Retire } else { .None }
     if exists && is_dir { std.sys.Fs.exchange(root, path)? } else { std.sys.Fs.rename(root, path)? }
-    Replaced { dir: dir, path: path, version: version, action: action }
+    Replaced { dir: dir, lock: move lock, version: version, action: action }
 }
 
 priv fn finish(move replaced: Replaced) -> Installed needs { std.sys.Fs } fails { std.sys.IoError } {
-    let Replaced { dir, path, version, action } = move replaced
-    defer remove_quiet(dir)
+    let Replaced { lock, dir, version, action, journal } = move replaced
+    defer unlock(move lock)
+    let path = lock.target.path
     defer sync_parent(path)
     let backup = backup_path(path)
     let previous: Option<str> = match action {
         .None => .None
         .Retire => { retire(backup, dir); .None }
-        .Publish { old, is_dir, had_backup } => {
+        .Publish { old, exchange, had_backup } => {
             try {
-                keep_as(old, backup, is_dir && had_backup)?
+                keep_as(old, backup, exchange && had_backup)?
                 .Some(backup)
             } catch {
                 std.sys.IoError { kind, path: at } => {
-                    let undone = if is_dir { exchanged(old, path) } else { renamed(old, path) }
-                    if undone { fail std.sys.IoError { kind: kind, path: at } }
+                    let undone = if exchange { exchanged(old, path) } else { renamed(old, path) }
+                    if undone {
+                        remove_quiet(dir)
+                        if journal is .Some(file) { let _ = worked(try finish_trial(path, file)) }
+                        fail std.sys.IoError { kind: kind, path: at }
+                    }
+                    // A supervised transaction still owns the original. Leave it
+                    // under the journal until pending() can finish publication.
+                    if journal.is_some() {
+                        if had_backup { retire(backup, dir) }
+                        return Installed { version: version, path: path.clone() }
+                    }
                     // The new version stands. A fresh process must not restore an older generation.
                     if had_backup { retire(backup, dir) }
                     .None
@@ -191,6 +285,7 @@ priv fn finish(move replaced: Replaced) -> Installed needs { std.sys.Fs } fails 
             }
         }
     }
+    remove_quiet(dir)
     Installed { version: version, path: path.clone(), previous: previous }
 }
 
@@ -219,14 +314,21 @@ priv fn second_name(path: str, name: str) needs { std.sys.Fs } fails { std.sys.I
 /// Puts back the version that the last update replaced. It works from the path alone, so a new
 /// process can call it. Only one version is kept, so it works once per update.
 pub fn rollback(destination: Destination) needs { std.sys.Fs } fails { ConfigError, InstallError } {
-    check_destination(destination)?
-    try { restore(destination.path(), !(destination is .File { .. }))? } catch {
+    let target = install_path(destination)?
+    try {
+        let lock = lock_install(move target)?
+        defer unlock(move lock)
+        require_idle(lock.target.path)?
+        restore(lock)?
+    } catch {
         std.sys.IoError { kind, path } => fail .Io { step: "restore", cause: std.sys.IoError { kind: kind, path: path } }
         e => fail e
     }
 }
 
-priv fn restore(path: str, is_dir: bool) needs { std.sys.Fs } fails { InstallError, std.sys.IoError } {
+priv fn restore(lock: InstallLock) needs { std.sys.Fs } fails { InstallError, std.sys.IoError } {
+    let path = lock.target.path
+    let is_dir = lock.target.directory
     let backup = backup_path(path)
     if !std.sys.Fs.exists(backup)? { fail .NoBackup(path.clone()) }
     let prior = checked_stat(backup, is_dir)?
@@ -337,3 +439,70 @@ priv fn renamed(from: str, to: str) -> bool needs { std.sys.Fs } { worked(try st
 priv fn exchanged(from: str, to: str) -> bool needs { std.sys.Fs } { worked(try std.sys.Fs.exchange(from, to)) }
 
 priv fn worked(result: Result<(), std.sys.IoError>) -> bool { result is .Ok(_) }
+
+priv fn lock_directory(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .Dir || info.file_id().is_none() || info.file_id() != std.sys.Fs.lstat(path)?.file_id() {
+        fail std.sys.io(.Invalid, path)
+    }
+    move fd
+}
+
+priv fn identity(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return ""
+        _ => ?
+    }
+    let id = info.file_id() ?? fail std.sys.io(.Invalid, path)
+    "${id.dev}-${id.low}-${id.high}"
+}
+
+// The lock owns the validated destination. No transaction phase can switch
+// the path or drop the descriptor before the backup has been settled.
+priv linear struct InstallLock {
+    priv target: InstallPath
+    priv fd: std.os.Fd
+}
+
+priv fn lock_install(move target: InstallPath) -> InstallLock needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = lock_directory(parent_of(target.path))?
+    InstallLock { target: move target, fd: move fd }
+}
+
+priv fn unlock(move lock: InstallLock) needs { std.sys.Fs } {
+    let InstallLock { target: _, fd } = move lock
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn guard_stage(move staged: Staged) -> LockedStage needs { std.sys.Fs } fails { InstallError } {
+    errdefer Staged.discard(move staged)
+    let target = install_path(staged.destination) ?? fail .Io { step: "lock", cause: std.sys.io(.Invalid, staged.dir) }
+    let lock = lock_install(move target) catch { e => fail .Io { step: "lock", cause: e } }
+    errdefer unlock(move lock)
+    validate_stage(staged.owned, lock.target.path, staged.dir, staged.root, staged.seal) catch {
+        e => fail .Io { step: "lock", cause: e }
+    }
+    LockedStage { lock: move lock, staged: move staged }
+}
+
+// Inspectors and progress callbacks can take arbitrarily long. Recheck both
+// names and the signed checkpoint after they return, before any live mutation.
+priv fn validate_stage(owned: StageIdentity, path: str, dir: str, root: str, binding: Option<Seal>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    require_idle(path)?
+    if binding is .Some(seal) {
+        validate_storage(seal)?
+        if !identity(seal.journal)?.is_empty() || quarantined(seal.state, seal.build)? ||
+            owned.before != seal.before || read_build(seal.state)? != .Some(seal.build.clone()) {
+            fail std.sys.io(.Invalid, seal.state)
+        }
+    }
+    if identity(parent_of(path))? != owned.parent || identity(path)? != owned.before ||
+        identity(dir)? != owned.dir || identity("${dir}/candidate")? != owned.candidate ||
+        identity(root)? != owned.root {
+        fail std.sys.io(.Invalid, path)
+    }
+}

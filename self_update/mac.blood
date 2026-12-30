@@ -81,30 +81,10 @@ priv layer DeveloperID(move version: str, move current: str): Inspector needs { 
     }
 }
 
-// Lock after download and keep the descriptor alive through inspection, exchange and backup.
-priv fn lock_bundle(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
-    errdefer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
-    let info = std.sys.Fs.stat_fd(fd)?
-    if info.kind != .Dir || info.file_id().is_none() || info.file_id() != std.sys.Fs.lstat(path)?.file_id() {
-        fail std.sys.io(.Invalid, path)
-    }
-    move fd
-}
-
 /// Installs a release of the running Developer ID app, preserving the lock through replacement.
 pub fn Plan.install_macos(move plan: Plan) -> Installed needs { Fetch, Verifier, std.sys.Fs, Progress, MacNative } fails { Error } {
-    if std.os.target() != .MacOs || !(plan.config.destination is .Bundle { .. }) {
+    if std.os.target() != .MacOs || !(plan.destination is .Bundle { .. }) {
         fail .Config(.InvalidConfig { field: "destination", reason: "expected a macOS bundle" })
     }
-    let path = plan.config.destination.path()
-    let version = plan.release.version.clone()
-    let current = plan.config.current_version.clone()
-    let verified = download_checked(move plan)?
-    let fd = lock_bundle(path) catch { e => fail .Install(.Io { step: "lock", cause: e }) }
-    defer std.sys.Fs.close_quiet(move fd)
-    provide { DeveloperID(move version, move current) } {
-        install_checked(move verified)?
-    }
+    download_checked(move plan)?.install_macos()?
 }

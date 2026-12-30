@@ -198,7 +198,12 @@ pub layer Fetch.Bearer(move server: str, move token: str): Fetch needs { std.sys
 
 priv fn download(asset: Asset, limit: std.NonZeroU64) -> Vec<u8> needs { Fetch, Progress }
     fails { ConfigError, FetchError, ReleaseError } {
-    check_asset(asset)?
+    fetch_binary(checked_target(asset)?, limit)?
+}
+
+priv fn fetch_binary(target: DownloadTarget, limit: std.NonZeroU64) -> Vec<u8> needs { Fetch, Progress }
+    fails { ConfigError, FetchError, ReleaseError } {
+    let asset = target.asset
     Progress.report(.Downloading(asset.name.clone()))
     let bytes = Fetch.get(asset.url, .Binary, limit)?.data
     if bytes.len() > limit { fail .TooLarge { what: "the download", limit: limit } }

@@ -49,8 +49,13 @@ priv fn checksum_from_sums(sums: str, filename: str) -> str fails { TrustError }
 }
 
 priv fn safe_member(path: str) -> bool {
-    for part in path.split("/") { if !safe_name(part) { return false } }
-    !path.is_empty()
+    let start: u64 = 0
+    loop {
+        let end = path.find_from("/", start) ?? path.len()
+        if !safe_name(path[start..end]) { return false }
+        if end == path.len() { return true }
+        start = end + 1
+    }
 }
 
 /// Fills `{{ key }}` from `values`. Values can't add path separators.
@@ -77,11 +82,13 @@ priv fn expand(pattern: str, values: Vec<(str, str)>) -> str fails { ConfigError
     result
 }
 
+priv struct MemberPath { value: str }
+
 /// As `expand`, for a path inside an archive.
-priv fn member_path(pattern: str, values: Vec<(str, str)>) -> str fails { ConfigError, ReleaseError } {
+priv fn member_path(pattern: str, values: Vec<(str, str)>) -> MemberPath fails { ConfigError, ReleaseError } {
     let path = expand(pattern, values)?
     if !safe_member(path) { fail bad_destination("has an unsafe member pattern") }
-    path
+    MemberPath { value: path }
 }
 
 priv fn bad_archive(asset: str, reason: str) -> ReleaseError { .BadArchive { asset: asset.clone(), reason: reason.clone() } }

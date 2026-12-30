@@ -1,0 +1,254 @@
+namespace self_update
+
+// Exit inside the filesystem call. No defers, in-memory state or locks can
+// carry over to the test process that performs recovery.
+priv layer StopSwap(move at: str): std.sys.Fs needs { std.sys.Fs, std.sys.Process } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(from, to)?
+        if at == "after-marker" { std.sys.Process.exit(81) }
+    }
+    fn exchange(a: str, b: str) fails { std.sys.IoError } {
+        let step = if a.ends_with(".previous") { "restore" } else if b.ends_with(".previous") { "backup" } else { "live" }
+        if (at == "linked" && step == "live") || at == "before-$step" { std.sys.Process.exit(81) }
+        std.sys.Fs.exchange(a, b)?
+        if at == "after-$step" { std.sys.Process.exit(81) }
+    }
+    ..
+}
+
+test "supervised install survives abrupt process exit at exchange boundaries" {
+    provide { std.sys.Host, Progress.Silent, Inspector.None, Verifier.Unverified } {
+        if std.sys.Env.var("SELF_UPDATE_CRASH_FIXTURE") is .Some(dir) {
+            let at = std.sys.Env.var("SELF_UPDATE_CRASH_STEP") ?? ""
+            assert std.sys.Fs.read_text("$dir/fixture")? == at
+            let config = signed_config("$dir/app")
+            let feed = signed_feed(dir)
+            config.recovery = .Supervised
+            let plan = offered(feed, config, sample_build(2, "new"))?.update ?? fail invalid_feed("no plan")
+            provide { StopSwap(at.clone()), Files([(plan.asset().url.clone(), std.bytes.of_str("new"))]) } {
+                let _ = plan.install()?
+                let p = feed.pending(config.destination)? ?? fail invalid_feed("missing trial")
+                feed.startup_failed(config.destination, p.token)?
+            }
+            assert false
+            return
+        }
+        for manual in [false, true] {
+            for at in ["linked", "after-marker", "before-live", "after-live", "before-backup", "after-backup", "before-restore", "after-restore"] {
+                let temp = std.r#test.TempDir.new()?
+                defer std.r#test.TempDir.close_quiet(move temp)
+                let dir = temp.path()
+                let path = temp.join("app")?
+                let config = signed_config(path)
+                let feed = signed_feed(dir)
+                std.sys.write_text(temp.join("fixture")?, at)?
+                let _ = install(config, "older")?
+                let _ = install(config, "old")?
+                if at == "linked" {
+                    std.sys.Fs.remove(backup_path(path))?
+                    std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(backup_path(path)))?
+                }
+                let untouched = at == "before-live" || at == "after-marker" || at == "linked"
+                let cmd = std.sys.command(std.sys.Process.self_path()?)
+                cmd.args = std.os.args()
+                cmd.env = .Some(["SELF_UPDATE_CRASH_FIXTURE=$dir", "SELF_UPDATE_CRASH_STEP=$at"])
+                cmd.timeout_ns = 10_000_000_000
+                let child = std.sys.Process.run_status(cmd)?
+                if child.status != std.sys.Exit.Code(81) { dbg(child.stderr); dbg(child.stdout); assert false }
+                // Regression for the three model counterexamples. Even after
+                // process death the path-only API must not consume a trial backup.
+                let live = std.sys.Fs.read_text(path)?
+                let backup = std.sys.Fs.read_text(backup_path(path))?
+                let plain: Option<()> = try rollback(config.destination)
+                assert plain.is_none()
+                assert std.sys.Fs.read_text(path)? == live && std.sys.Fs.read_text(backup_path(path))? == backup
+                if at == "after-marker" {
+                    let marker = trial_marker(path)
+                    let fields = read_record(marker)?.split("\n")
+                    let stage = "$dir/${fields[2]}"
+                    let other = temp.join("unrelated")?
+                    std.sys.Fs.make_dir_all(other)?
+                    for name in [stage.clone(), "$stage/candidate"] {
+                        std.sys.Fs.exchange(name, other)?
+                        let refused: Option<Option<Pending>> = try feed.pending(config.destination)
+                        assert refused.is_none() && std.sys.Fs.exists(marker)? && std.sys.Fs.exists(name)?
+                        std.sys.Fs.exchange(name, other)?
+                    }
+                    let root = "$stage/candidate/app"
+                    let file = temp.join("foreign")?
+                    std.sys.write_text(file, "foreign")?
+                    std.sys.Fs.exchange(root, file)?
+                    let refused: Option<Option<Pending>> = try feed.pending(config.destination)
+                    assert refused.is_none() && std.sys.Fs.read_text(root)? == "foreign"
+                    std.sys.Fs.exchange(root, file)?
+                }
+                if manual {
+                    feed.rollback(config.destination)?
+                    if untouched {
+                        assert std.sys.Fs.read_text(backup_path(path))? == backup
+                    } else {
+                        assert !std.sys.Fs.exists(backup_path(path))?
+                    }
+                    let available = offered(feed, config, sample_build(2, "new"))?.update.is_some()
+                    assert available == !at.ends_with("restore")
+                } else {
+                    let p = feed.pending(config.destination)?
+                    if untouched || at == "after-restore" { assert p.is_none() }
+                    else {
+                        assert std.sys.Fs.read_text(path)? == "new"
+                        assert std.sys.Fs.read_text(backup_path(path))? == "old"
+                        let trial = p ?? fail invalid_feed("missing launch")
+                        feed.startup_failed(config.destination, trial.token)?
+                    }
+                }
+                assert !std.sys.Fs.exists(trial_marker(path))?
+                assert std.sys.Fs.read_text(path)? == "old" && feed.pending(config.destination)?.is_none()
+                assert !listing(dir)?.contains(".app.update-")
+            }
+        }
+    }
+}
+
+test "failed backup publication recovers the old build even if undo also fails" {
+    provide { std.sys.Host, Progress.Silent, Verifier.Unverified, Inspector.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let config = signed_config(path)
+        let feed = signed_feed(temp.path())
+        let _ = install(config, "older")?
+        let _ = install(config, "old")?
+        config.recovery = .Supervised
+        let plan = offered(feed, config, sample_build(3, "new"))?.update ?? fail invalid_feed("no plan")
+        provide { Files([(plan.asset().url.clone(), std.bytes.of_str("new"))]) } {
+            provide { NoMove(".previous") } {
+                assert (try plan.clone().install()) is .Err(_)
+            }
+            assert std.sys.Fs.read_text(path)? == "old" && feed.pending(config.destination)?.is_none()
+            provide { FailAfterReplace(2) } {
+                assert plan.install()?.previous.is_none()
+            }
+        }
+        let p = feed.pending(config.destination)? ?? fail invalid_feed("missing recovery")
+        assert !listing(temp.path())?.contains(".app.update-")
+        provide { NoMove("/app") } {
+            let failed: Option<()> = try feed.startup_failed(config.destination, p.token)
+            assert failed.is_none()
+        }
+        let retry = feed.pending(config.destination)? ?? fail invalid_feed("missing retry")
+        assert retry.restore_failed && std.sys.Fs.read_text(path)? == "new"
+        let late: Option<()> = try feed.confirm(config.destination, p.token)
+        assert late.is_none()
+        feed.startup_failed(config.destination, p.token)?
+        assert std.sys.Fs.read_text(path)? == "old"
+    }
+}
+
+test "supervised bundle recovery rejects a changed backup and a corrupt journal" {
+    provide { std.sys.Host, Progress.Silent, Verifier.Unverified, Inspector.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("Demo.app")?
+        let config = signed_config(path)
+        config.destination = .Bundle { path: path.clone(), member: "Demo.app" }
+        config.asset = .Named("demo.tgz")
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.write_text("$path/old", "original")?
+        let feed = signed_feed(temp.path())
+        config.recovery = .Supervised
+        let bytes = bundle_archive([bundle_file("Demo.app/Contents/MacOS/demo", "program", 493)])?
+        let b = Build { sequence: 4, version: "1.1.0", size: bytes.len(), digest: std.enc.hex_32(std.crypto.sha256(bytes)) }
+        let text = sample_manifest(feed, b).replace("1.1.0/demo", "1.1.0/demo.tgz")
+        let journal = "${temp.path()}/${scope_hash(path)}.pending"
+        provide { Files([("https://host/feed", std.bytes.of_str(text)), ("https://host/v1.1.0/demo.tgz", move bytes)]) } {
+            let plan = feed.check(config)?.update ?? fail invalid_feed("missing plan")
+            let _ = plan.install()?
+            let p = feed.pending(config.destination)? ?? fail invalid_feed("missing trial")
+            let next = feed.check(config)?.update ?? fail invalid_feed("missing plan")
+            assert (try next.install()) is .Err(_)
+            let saved = std.sys.Fs.read_text(journal)?
+            std.sys.write_text(journal, saved.replace("1.1.0", "1.1.1"))?
+            let damaged: Option<Option<Pending>> = try feed.pending(config.destination)
+            assert damaged.is_none()
+            std.sys.write_text(journal, saved)?
+            let backup = backup_path(path)
+            let other = temp.join("other")?
+            std.sys.Fs.make_dir_all(other)?
+            std.sys.Fs.exchange(backup, other)?
+            let ambiguous: Option<()> = try feed.startup_failed(config.destination, p.token)
+            assert ambiguous.is_none() && std.sys.Fs.read_text("$path/Contents/MacOS/demo")? == "program"
+            std.sys.Fs.exchange(backup, other)?
+            feed.startup_failed(config.destination, p.token)?
+            assert std.sys.Fs.read_text("$path/old")? == "original"
+            let repeated: Option<()> = try feed.startup_failed(config.destination, p.token)
+            assert repeated.is_none()
+        }
+    }
+}
+
+test "quarantining a second build does not readmit the first one" {
+    provide { std.sys.Host, Progress.Silent, Inspector.None, Verifier.Unverified } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let config = signed_config(temp.join("app")?)
+        let feed = signed_feed(temp.path())
+        let _ = install(config, "old")?
+        config.recovery = .Supervised
+        for item in [(1u64, "one"), (2u64, "two")] {
+            let plan = offered(feed, config, sample_build(item.0, item.1))?.update ?? fail invalid_feed("missing plan")
+            provide { Files([(plan.asset().url.clone(), std.bytes.of_str(item.1))]) } {
+                let _ = plan.install()?
+            }
+            let p = feed.pending(config.destination)? ?? fail invalid_feed("missing trial")
+            feed.startup_failed(config.destination, p.token)?
+        }
+        assert offered(feed, config, sample_build(3, "one"))?.update.is_none()
+        assert offered(feed, config, sample_build(4, "two"))?.update.is_none()
+        assert offered(feed, config, sample_build(5, "three"))?.update.is_some()
+    }
+}
+
+test "only the owning feed can settle a marker left between durable writes" {
+    provide { std.sys.Host, Progress.Silent, Inspector.None } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = temp.join("app")?
+        let state = temp.join("state")?
+        std.sys.Fs.create_dir_mode(state, 448)?
+        let feed = signed_feed(state)
+        let config = signed_config(path)
+        let _ = install(config, "older")?
+        let _ = install(config, "old")?
+        let marker = trial_marker(path)
+        let journal = "$state/${scope_hash(path)}.pending"
+        write_record(marker, boundary(path, journal)?)?
+        let foreign = signed_feed(temp.path())
+        let denied: Option<()> = try foreign.rollback(config.destination)
+        let blocked: Option<Installed> = try install(config, "new")
+        assert denied.is_none() && blocked.is_none() && std.sys.Fs.exists(marker)?
+        let other = temp.join("other")?
+        std.sys.write_text(other, "unrelated")?
+        std.sys.Fs.exchange(path, other)?
+        let changed: Option<Option<Pending>> = try feed.pending(config.destination)
+        assert changed.is_none() && std.sys.Fs.exists(marker)?
+        std.sys.Fs.exchange(path, other)?
+        feed.rollback(config.destination)?
+        assert !std.sys.Fs.exists(marker)? && std.sys.Fs.read_text(path)? == "old"
+        assert std.sys.Fs.read_text(backup_path(path))? == "older"
+        feed.rollback(config.destination)?
+        assert std.sys.Fs.read_text(path)? == "older"
+    }
+}
+
+test "recovery rejects stale decisions before publishing or removing files" {
+    let swapped = RecoverySnapshot { live: .New, backup: .Earlier, scratch: .Old, staged: true }
+    assert decide_recovery(swapped, .Inspect, "trial", false) == .Active { publish: true, outcome: .Await }
+    assert decide_recovery(swapped, .Confirm("other"), "trial", false) == .Refuse
+    assert decide_recovery(swapped, .Failed("other"), "trial", false) == .Refuse
+    assert decide_recovery(swapped, .Confirm("trial"), "trial", true) == .Refuse
+    swapped.scratch = .Unknown
+    assert decide_recovery(swapped, .Rollback, "trial", false) == .Refuse
+    swapped.scratch = .Old
+    swapped.backup = .Unknown
+    assert decide_recovery(swapped, .Inspect, "trial", false) == .Refuse
+}
