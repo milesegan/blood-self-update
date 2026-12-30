@@ -6,7 +6,7 @@ priv const PUBLISHER: str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
 /// Replaces a single executable. Edit the names before you run it.
 pub fn main() fails { self_update.ConfigError, self_update.Error } {
     provide {
-        http.Client.Host, self_update.Progress.Silent,
+        tls.Unaudited, http.Client.Host, self_update.Progress.Silent,
         self_update.Fetch.Anonymous, self_update.Inspector.None,
         self_update.Verifier.Zipsign([self_update.verifying_key(PUBLISHER)?])
     } {

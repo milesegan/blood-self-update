@@ -12,7 +12,7 @@ they finish. Run updates in a background task if your program has a UI.
 Progress is silent by default.
 
 HTTP and TLS come from Blood's own packages, so no external HTTP program is needed. Built with
-Blood 0.0.26. The release discovery and single-file installation started as a port of the Rust
+Blood 0.0.28. The release discovery and single-file installation started as a port of the Rust
 crate [self_update 1.4.0](https://docs.rs/self_update/1.4.0/self_update/).
 
 **Blood's TLS and cryptography are pre-alpha and unaudited, and so is the signature check here.
@@ -25,13 +25,14 @@ Dep {
     name: "self_update"
     source: .Git {
         url: "https://github.com/milesegan/blood-self-update.git"
-        tag: "v0.4.0"
+        tag: "v0.5.0"
         path: "self_update"
     }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     allow_ffi: true
 }
 Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "tls", source: .Blood, caps: [.Fs] }
 ```
 
 `restart` calls `execve`, which is why `allow_ffi` is needed. Copy
@@ -39,11 +40,10 @@ the `grants` from [workspace.blood](workspace.blood) into your own workspace, th
 `blood pkg lock`. The optional `Inspector.Codesign` layer runs `/usr/bin/codesign` through
 `std.sys.Process`.
 
-## Sandboxed Developer ID apps (0.5.0 preview)
+## Sandboxed Developer ID apps (preview)
 
-The dependency examples pin the published 0.4.0 API. For this unreleased path use the
-matching checkout of `self_update` and [installer](installer), with the same capabilities
-and `allow_ffi: true`. The host uses Foundation and Security. Only the separately signed
+Available starting with v0.5.0. Use `self_update` and the [installer](installer) from the
+same tag, with the same capabilities and `allow_ffi: true`. The host uses Foundation and Security. Only the separately signed
 XPC service needs AppKit for relaunch. See the [packaging and test guide](docs/sandbox.md)
 and the [offline signed fixture](fixture/run.py).
 
@@ -91,7 +91,7 @@ priv const PUBLISHER: str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
 /// Replaces a single executable. Edit the names before you run it.
 pub fn main() fails { self_update.ConfigError, self_update.Error } {
     provide {
-        http.Client.Host, self_update.Progress.Silent,
+        tls.Unaudited, http.Client.Host, self_update.Progress.Silent,
         self_update.Fetch.Anonymous, self_update.Inspector.None,
         self_update.Verifier.Zipsign([self_update.verifying_key(PUBLISHER)?])
     } {
@@ -416,7 +416,7 @@ Dep {
     name: "self_update.terminal"
     source: .Git {
         url: "https://github.com/milesegan/blood-self-update.git"
-        tag: "v0.4.0"
+        tag: "v0.5.0"
         path: "terminal"
     }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
@@ -457,6 +457,8 @@ The method defaults to true. Return false for a phase-only observer.
   TLS 1.3, and follows up to eight HTTPS redirects within five minutes.
 - `Fetch.Bearer("https://api.github.com", token)` is for private releases. The token goes only to
   that exact origin, including the port, and is dropped on redirects elsewhere.
+- Blood 0.0.27 and later have you choose the TLS backend. Provide `tls.Unaudited`, Blood's own,
+  or another `tls.Tls` layer beside the HTTP client. `http.ClientFetch` needs one too.
 - Use `http.Client.Host` at the program root for live progress. It provides `std.sys.Host`,
   `std.tasks.PoolTasks`, `http.DnsLookup` and `http.Client.Live`. If you already provide the
   other three, use `http.Client.Live` directly. The older `http.ClientFetch` buffers the

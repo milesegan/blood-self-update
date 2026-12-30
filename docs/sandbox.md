@@ -9,7 +9,7 @@ Keep application data outside the app bundle.
 
 ## Run the offline example
 
-Use Blood 0.0.26 with its locked dependencies already cached, Xcode, Python 3,
+Use Blood 0.0.28 with its locked dependencies already cached, Xcode, Python 3,
 Node with Ed25519 support, an interactive macOS session and a local Developer ID
 Application identity. Run from this checkout.
 

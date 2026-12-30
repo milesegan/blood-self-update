@@ -25,7 +25,7 @@ let done = plan.download()?.install()?
 
 ```blood
 provide {
-    http.Client.Host, self_update.Progress.Silent,
+    tls.Unaudited, http.Client.Host, self_update.Progress.Silent,
     self_update.Fetch.Anonymous, self_update.Inspector.None,
     self_update.Verifier.Zipsign([self_update.verifying_key(PUBLIC_KEY)?])
 } { .. }
