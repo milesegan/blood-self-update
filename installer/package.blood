@@ -1,6 +1,6 @@
 Package {
     name: "installer"
-    ffi: Ffi { symbols: ["su_inspect", "su_exit", "su_launch", "su_install"] }
+    ffi: Ffi { symbols: ["su_inspect", "su_confirm", "su_exit", "su_launch", "su_install"] }
     deps: [
         Dep { name: "self_update", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

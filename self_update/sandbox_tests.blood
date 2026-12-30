@@ -22,7 +22,7 @@ test "sandbox normalizes only numeric marketing versions and requires increasing
     let b = sample_build(11, "data")
     b.version = "0.7.0"
     let manifest = sandbox_manifest(b)
-    let offer = sandbox_offer(policy, host, std.bytes.of_str(manifest))? ?? fail invalid_feed("missing")
+    let offer = sandbox_offer(validate_sandbox(policy, host)?, std.bytes.of_str(manifest))? ?? fail invalid_feed("missing")
     assert offer.number() == 11 && offer.version() == "0.7.0"
     assert offer.plan.asset().url == "https://host/Demo-0.7.0.tar.gz"
     for change in [("Demo-0.7.0", "Demo-0.6.0"), ("host/", "other/"), ("tar.gz", "zip"), ("0.7.0", "0.8.0")] {
@@ -31,7 +31,7 @@ test "sandbox normalizes only numeric marketing versions and requires increasing
     for bad in ["", "-1", "0", "01", "10.0", "18446744073709551616"] { assert decimal_build(bad).is_none() }
     for bad in ["0", "v0.7", "0.7-beta", "0.7.0+11", "0.7.0.1", "0..7"] { assert marketing(bad).is_none() }
     b.sequence = 10
-    assert sandbox_offer(policy, host, std.bytes.of_str(sandbox_manifest(b)))?.is_none()
+    assert sandbox_offer(validate_sandbox(policy, host)?, std.bytes.of_str(sandbox_manifest(b)))?.is_none()
     for bad in [(9u64, "0.8.0"), (10, "0.8.0"), (11, "0.6.9"), (11, "0.7.1-beta")] {
         b.sequence = bad.0
         b.version = bad.1.clone()
@@ -47,46 +47,86 @@ test "sandbox normalizes only numeric marketing versions and requires increasing
 priv fn test_candidate() -> SandboxCandidate {
     let app = sandbox_host("/stage/Demo.app")
     app.build = "11"
-    SandboxCandidate { app: app, minimum: "15.0", major: 15, minor: 1, patch: 0 }
+    SandboxCandidate { app: app, architecture: true, per_arch_minimum: false, minimum: "15.0", major: 15, minor: 1, patch: 0 }
 }
 
 test "sandbox requires the signed build, identity and compatible system" {
     let host = sandbox_host("/Apps/Demo.app")
     let candidate = test_candidate()
-    let b = sample_build(11, "data")
-    b.version = "0.7.0"
-    assert matches_build(candidate, host, b)
+    let expected = bundle_version(candidate.app) ?? fail invalid_feed("missing version")
+    assert matches_build(candidate, host.identifier, expected)
     for bad in ["", "16", "15.1.1", "invalid"] {
         candidate.minimum = bad.clone()
-        assert !matches_build(candidate, host, b)
+        assert !matches_build(candidate, host.identifier, expected)
     }
     candidate = test_candidate()
+    candidate.architecture = false
+    assert !matches_build(candidate, host.identifier, expected)
+    candidate = test_candidate()
+    candidate.per_arch_minimum = true
+    assert !matches_build(candidate, host.identifier, expected)
+    candidate = test_candidate()
     candidate.app.identifier = "org.other"
-    assert !matches_build(candidate, host, b)
+    assert !matches_build(candidate, host.identifier, expected)
     candidate = test_candidate()
     candidate.app.build = "12"
-    assert !matches_build(candidate, host, b)
+    assert !matches_build(candidate, host.identifier, expected)
     candidate = test_candidate()
     candidate.app.version = "0.6"
-    assert !matches_build(candidate, host, b)
+    assert !matches_build(candidate, host.identifier, expected)
 }
 
-priv layer FakeInstaller(move mode: str): Installer needs { std.sys.Fs } {
-    fn inspect(path: str) -> Option<SandboxCandidate> {
+priv layer FakeTrust(move mode: str, path: str): BundleTrust needs { std.sys.Fs } {
+    fn host() -> HostEvidence {
+        let result = HostEvidence { app: sandbox_host(path), policy: sandbox_policy(), writable: mode != "readonly" }
+        if mode == "policy" { result.policy.key = "invalid" }
+        result
+    }
+    fn inspect(candidate: str) -> Option<SandboxCandidate> {
         if mode == "signature" { return .None }
         if mode == "changed" {
-            if std.sys.Fs.exists("$path/seen") ?? true { return .None }
-            std.sys.write_text("$path/seen", "") ?? return .None
+            if std.sys.Fs.exists("$candidate/seen") ?? true { return .None }
+            std.sys.write_text("$candidate/seen", "") ?? return .None
         }
         .Some(test_candidate())
     }
-    fn await_exit() -> bool { mode != "timeout" }
-    fn launch(original: bool) -> SandboxLaunch {
-        if original { return .Accepted }
+}
+
+priv layer FakeLifetime(move mode: str): HostLifetime {
+    fn confirm(seconds: u64) -> bool { mode != "abandoned" }
+    fn await_exit(seconds: u64) -> bool { mode != "timeout" }
+}
+
+priv layer FakeLaunch(move mode: str): Relaunch {
+    fn launch(target: LaunchTarget, seconds: u64) -> SandboxLaunch {
+        if mode == "restart" { return .Refused }
+        if mode == "restart-unknown" && target is .Original { return .Unknown }
+        if target is .Original { return .Accepted }
+        if mode == "rollback" || mode == "restart-unknown" || mode == "moved" { return .Refused }
         if mode == "failure" { return .Refused }
         if mode == "uncertain" { return .Unknown }
         .Accepted
     }
+}
+
+priv layer FailSandbox(move fault: str): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        if fault == "stage" && mode == 493 { fail std.sys.io(.Invalid, path) }
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn exchange(a: str, b: str) fails { std.sys.IoError } {
+        if fault == "exchange" || (fault == "rollback" && std.sys.Fs.exists("$b/new")?) {
+            fail std.sys.io(.Invalid, b)
+        }
+        let restoring = fault == "moved" && std.sys.Fs.exists("$b/new")?
+        std.sys.Fs.exchange(a, b)?
+        if restoring {
+            std.sys.Fs.rename(a, "$a.saved")?
+            std.sys.Fs.make_dir_all(a)?
+            std.sys.write_text("$a/foreign", "unrelated")?
+        }
+    }
+    ..
 }
 
 test "sandbox checks the private payload before extraction and recovers on refused launch" {
@@ -96,41 +136,62 @@ test "sandbox checks the private payload before extraction and recovers on refus
         let app = temp.join("Demo.app")?
         std.sys.Fs.make_dir_all(app)?
         std.sys.write_text("$app/old", "original")?
-        let host = sandbox_host(app)
-        let policy = sandbox_policy()
         let payload = bundle_archive([bundle_file("Demo.app/new", "replacement", 420)])?
         let b = Build { sequence: 11, version: "0.7.0", size: payload.len(), digest: std.enc.hex_32(std.crypto.sha256(payload)) }
         let manifest = sandbox_manifest(b)
-        for mode in ["signature", "timeout", "changed", "failure"] {
-            provide { FakeInstaller(mode.clone()) } {
-                assert serve_sandbox(host, policy, manifest, payload) == 0
+        for (mode, error) in [("signature", HandoffError.IncompatibleBundle), ("timeout", .HostTimeout),
+            ("abandoned", .Unacknowledged), ("readonly", .Unwritable),
+            ("stage", .StageFailed), ("policy", .InvalidPolicy), ("exchange", .ExchangeFailed),
+            ("changed", .StaleInstallation), ("failure", .LaunchRefused), ("restart", .RestartFailed)] {
+            provide { FailSandbox(mode.clone()), FakeTrust(mode.clone(), app), FakeLifetime(mode.clone()), FakeLaunch(mode.clone()) } {
+                assert (try serve_sandbox(manifest, payload)) == .Err(error)
                 assert std.sys.Fs.read_text("$app/old")? == "original"
                 assert listing(temp.path())? == "Demo.app"
             }
         }
-        provide { FakeInstaller("uncertain") } {
-            let other = temp.join("Other.app")?
-            std.sys.Fs.make_dir_all(other)?
-            std.sys.write_text("$other/old", "preserve")?
-            assert serve_sandbox(sandbox_host(other), policy, manifest, payload) == 0
-            assert std.sys.Fs.read_text("$other/new")? == "replacement"
-            let stage = ""
-            for entry in std.sys.Fs.list(temp.path())? {
-                if entry.name.starts_with(".Other.app.update-") { stage = temp.join(entry.name)? }
+        let other = temp.join("Other.app")?
+        for (mode, expected) in [("uncertain", HandoffError.LaunchUncertain), ("rollback", .RestoreFailed),
+            ("restart-unknown", .LaunchUncertain), ("moved", .StaleInstallation)] {
+            provide { FailSandbox(mode.clone()), FakeTrust(mode.clone(), other), FakeLifetime("ok"), FakeLaunch(mode.clone()) } {
+                std.sys.Fs.make_dir_all(other)?
+                std.sys.write_text("$other/old", "preserve")?
+                assert (try serve_sandbox(manifest, payload)) == .Err(expected)
+                let stage = ""
+                for entry in std.sys.Fs.list(temp.path())? {
+                    if entry.name.starts_with(".Other.app.update-") { stage = temp.join(entry.name)? }
+                }
+                assert !stage.is_empty()
+                let scratch = "$stage/candidate/Other.app"
+                if mode == "moved" {
+                    assert std.sys.Fs.read_text("$scratch/foreign")? == "unrelated"
+                    assert std.sys.Fs.read_text("$scratch.saved/new")? == "replacement"
+                    assert std.sys.Fs.read_text("$other/old")? == "preserve"
+                } else if mode == "restart-unknown" {
+                    assert std.sys.Fs.read_text("$scratch/new")? == "replacement"
+                    assert std.sys.Fs.read_text("$other/old")? == "preserve"
+                } else {
+                    assert std.sys.Fs.read_text("$other/new")? == "replacement"
+                    assert std.sys.Fs.read_text("$scratch/old")? == "preserve"
+                }
+                std.sys.Fs.remove_tree(stage)?
+                std.sys.Fs.remove_tree(other)?
             }
-            assert !stage.is_empty()
-            assert std.sys.Fs.read_text("$stage/candidate/Other.app/old")? == "preserve"
-            std.sys.Fs.remove_tree(stage)?
-            std.sys.Fs.remove_tree(other)?
         }
-        provide { FakeInstaller("ok") } {
-            assert serve_sandbox(host, policy, manifest.replace("0.7.0", "0.8.0"), payload) == 0
-            assert serve_sandbox(host, policy, manifest, "short") == 0
+        provide { FakeTrust("ok", app), FakeLifetime("ok"), FakeLaunch("ok") } {
+            let same = b.clone()
+            same.sequence = 10
+            assert (try serve_sandbox(sandbox_manifest(same), payload)) == .Err(.NoUpgrade)
+            let busy = lock_directory(temp.path())?
+            let refused = try serve_sandbox(manifest, payload)
+            std.sys.Fs.close_quiet(move busy)
+            assert refused == .Err(.LockFailed)
+            assert (try serve_sandbox(manifest.replace("0.7.0", "0.8.0"), payload)) == .Err(.InvalidPublisher)
+            assert (try serve_sandbox(manifest, "short")) == .Err(.InvalidArchive)
             let altered = payload.clone()
             altered[0] ^= 1
-            assert serve_sandbox(host, policy, manifest, altered) == 0
+            assert (try serve_sandbox(manifest, altered)) == .Err(.InvalidArchive)
             assert listing(temp.path())? == "Demo.app"
-            assert serve_sandbox(host, policy, manifest, payload) == 1
+            serve_sandbox(manifest, payload)?
             assert std.sys.Fs.read_text("$app/new")? == "replacement"
             assert listing(temp.path())? == "Demo.app"
         }
@@ -138,6 +199,69 @@ test "sandbox checks the private payload before extraction and recovers on refus
 }
 
 priv fn refused_sandbox(policy: SandboxPolicy, host: MacBundle, move raw: Vec<u8>) -> bool {
-    let result: Option<Option<SandboxUpdate>> = try sandbox_offer(policy, host, move raw)
+    let settings = validate_sandbox(policy, host) ?? return true
+    let result: Option<Option<SandboxUpdate>> = try sandbox_offer(move settings, move raw)
     result.is_none()
+}
+
+test "sandbox process death on either side of exchange leaves both complete copies and releases lock" {
+    provide { std.sys.Host, Progress.Silent } {
+        if std.sys.Env.var("BLOOD_SANDBOX_CRASH_DIR") is .Some(dir) {
+            let at = std.sys.Env.var("BLOOD_SANDBOX_CRASH_STEP") ?? ""
+            assert at == "before-live" || at == "after-live"
+            // The parent supplies only a base. Never exchange an existing app in it.
+            let child = std.r#test.TempDir.new_in(dir, "swap")?
+            defer std.r#test.TempDir.close_quiet(move child)
+            let app = child.join("Demo.app")?
+            std.sys.Fs.make_dir_all(app)?
+            std.sys.write_text("$app/old", "original")?
+            let bytes = bundle_archive([bundle_file("Demo.app/new", "replacement", 420)])?
+            let b = Build { sequence: 11, version: "0.7.0", size: bytes.len(), digest: std.enc.hex_32(std.crypto.sha256(bytes)) }
+            provide { StopSwap(at.clone()), FakeTrust("ok", app), FakeLifetime("ok"), FakeLaunch("ok") } {
+                serve_sandbox(sandbox_manifest(b), bytes)?
+            }
+            assert false
+            return
+        }
+        for at in ["before-live", "after-live"] {
+            let temp = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let cmd = std.sys.command(std.sys.Process.self_path()?)
+            cmd.args = std.os.args()
+            cmd.env = .Some(["BLOOD_SANDBOX_CRASH_DIR=${temp.path()}", "BLOOD_SANDBOX_CRASH_STEP=$at"])
+            cmd.timeout_ns = 10_000_000_000
+            let child = std.sys.Process.run_status(cmd)?
+            assert child.status == .Code(81)
+            let dirs = std.sys.Fs.list(temp.path())?
+            assert dirs.len() == 1
+            let dir = temp.join(dirs[0].name)?
+            let app = "$dir/Demo.app"
+            let lock = lock_directory(dir)?
+            defer std.sys.Fs.close_quiet(move lock)
+            let other = ""
+            for entry in std.sys.Fs.list(dir)? {
+                if entry.name.starts_with(".Demo.app.update-") { other = "$dir/${entry.name}/candidate/Demo.app" }
+            }
+            assert !other.is_empty()
+            let old = if at == "before-live" { app.clone() } else { other.clone() }
+            let new = if at == "before-live" { other.clone() } else { app.clone() }
+            assert listing(old)? == "old" && std.sys.Fs.read_text("$old/old")? == "original"
+            assert listing(new)? == "new" && std.sys.Fs.read_text("$new/new")? == "replacement"
+        }
+    }
+}
+
+test "unknown wire statuses fail closed and builds have canonical decimal spelling" {
+    assert handoff_status(1) == .Ready && handoff_status(2) == .Manual
+    assert handoff_status(0) == .Refused && handoff_status(std.u64.MAX) == .Refused
+    verify.property(seed: 501, trials: 200) { mut tape =>
+        let number = tape.draw<u64>()
+        let major = tape.pick(100)
+        let minor = tape.pick(1000)
+        let text = "$major.$minor"
+        let parsed = decimal_build("$number")
+        let expected: Option<BuildNumber> = if number == 0 { .None } else { .Some(BuildNumber { value: number }) }
+        parsed == expected && decimal_build("0$number").is_none() &&
+            marketing(text).is_some() && marketing(text) == marketing("$text.0") && marketing(text) != marketing("$text.1")
+    }
 }

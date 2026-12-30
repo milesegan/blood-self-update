@@ -13,9 +13,14 @@ pub struct SandboxPolicy {
     pub name: str
 }
 
+priv const READY_SECONDS: u64 = 120
+priv const CONFIRM_SECONDS: u64 = 5
+priv const EXIT_SECONDS: u64 = 30
+priv const LAUNCH_SECONDS: u64 = 30
+
 pub extern service MacHandoff {
     fn policy(mut data: [u8]) -> u64 = "su_policy"
-    fn send(manifest: [u8], archive: [u8]) -> u64 = "su_handoff"
+    fn send(manifest: [u8], archive: [u8], ready_seconds: u64, confirm_seconds: u64) -> u64 = "su_handoff"
 }
 
 /// Read the BloodUpdate dictionary in the running app's Info.plist.
@@ -30,6 +35,8 @@ pub struct SandboxUpdate {
     priv manifest: Vec<u8>
     priv plan: Plan
     priv build: Build
+    priv digest: Sha256Digest
+    priv expected: BundleVersion
 }
 
 pub fn SandboxUpdate.version(update: SandboxUpdate) -> str { update.build.version.clone() }
@@ -41,13 +48,29 @@ pub enum Handoff {
     Manual { url: str }
 }
 
-priv fn decimal_build(text: str) -> Option<u64> {
-    let n = std.num.parse_u64(text) ?? return .None
-    if n == 0 || "$n" != text { return .None }
-    .Some(n)
+@derive(Copy, Eq)
+priv struct BuildNumber { priv value: u64 }
+
+@derive(Eq)
+priv struct MarketingVersion { priv value: semver.Version }
+
+@derive(Eq)
+priv struct BundleVersion {
+    priv marketing: MarketingVersion
+    priv number: BuildNumber
 }
 
-priv fn marketing(text: str) -> Option<semver.Version> {
+priv fn bundle_version(app: MacBundle) -> Option<BundleVersion> {
+    .Some(BundleVersion { marketing: marketing(app.version)?, number: decimal_build(app.build)? })
+}
+
+priv fn decimal_build(text: str) -> Option<BuildNumber> {
+    let n = std.num.parse_u64(text) ?? return .None
+    if n == 0 || "$n" != text { return .None }
+    .Some(BuildNumber { value: n })
+}
+
+priv fn marketing(text: str) -> Option<MarketingVersion> {
     let parts = text.split(".")
     if parts.len() != 2 && parts.len() != 3 { return .None }
     for part in parts {
@@ -55,16 +78,18 @@ priv fn marketing(text: str) -> Option<semver.Version> {
         for i in 0..part.len() { if !digit(part.byte(i)) { return .None } }
     }
     let full = if parts.len() == 2 { "$text.0" } else { text.clone() }
-    .Some(semver.Version.parse(full) ?? return .None)
+    .Some(MarketingVersion { value: semver.Version.parse(full) ?? return .None })
 }
 
-// Rune sequence is the monotonically increasing CFBundleVersion in this profile.
-// Keep the exact three-part signed version in the message and asset name.
-priv fn sandbox_offer(policy: SandboxPolicy, host: MacBundle, move raw: Vec<u8>) -> Option<SandboxUpdate>
-    fails { ConfigError, TrustError, ReleaseError } {
-    let current = marketing(host.version) ?? fail invalid_policy("invalid marketing version")
-    let number = decimal_build(host.build) ?? fail invalid_policy("invalid build number")
-    if !valid_feed(policy.feed) || !valid_feed(policy.directory) || !policy.directory.ends_with("/") ||
+priv struct ValidatedPolicy {
+    priv feed: RuneFeed
+    priv config: Config
+    priv current: BundleVersion
+}
+
+priv fn validate_sandbox(policy: SandboxPolicy, host: MacBundle) -> ValidatedPolicy fails { ConfigError } {
+    let current = bundle_version(host) ?? fail invalid_policy("invalid marketing version or build")
+    if host.identifier.is_empty() || !valid_feed(policy.feed) || !valid_feed(policy.directory) || !policy.directory.ends_with("/") ||
         !host.path.starts_with("/") || !host.path.ends_with(".app") || !safe_member(host.path[1..]) {
         fail invalid_policy("invalid sandbox location")
     }
@@ -75,41 +100,73 @@ priv fn sandbox_offer(policy: SandboxPolicy, host: MacBundle, move raw: Vec<u8>)
         app: policy.app.clone(), artifact: policy.artifact.clone(), channel: policy.channel.clone(),
         target: policy.target.clone(), keys: [verifying_key(policy.key)?], directory: policy.directory.clone(), state_dir: ""
     }
-    let .Some(offer) = parse_rune(feed, raw)? else { return .None }
-    let b = offer.build
-    let next = marketing(b.version) ?? fail invalid_feed("invalid release version")
-    if next.cmp_precedence(current) == .Less || b.sequence < number { fail invalid_feed("downgrade") }
-    if b.sequence == number {
-        if next.cmp_precedence(current) != .Equal { fail invalid_feed("reused build") }
-        return .None
-    }
     let config = Config {
         name: policy.name.clone(), source: .Manifest(policy.feed.clone()), current_version: host.version.clone(),
         platform: Platform { os: .MacOs, arch: .Aarch64 }, destination: .Bundle { path: host.path.clone() },
         asset: .Named("{{ name }}-{{ version }}.tar.gz")
     }
+    ValidatedPolicy { config: move config, feed: move feed, current: current }
+}
+
+// Rune sequence is the monotonically increasing CFBundleVersion in this profile.
+// Keep the exact three-part signed version in the message and asset name.
+priv fn sandbox_offer(move settings: ValidatedPolicy, move raw: Vec<u8>) -> Option<SandboxUpdate>
+    fails { ConfigError, TrustError, ReleaseError } {
+    let ValidatedPolicy { feed, config, current } = move settings
+    let .Some(offer) = parse_rune(feed, raw)? else { return .None }
+    let b = offer.build
+    let next = marketing(b.version) ?? fail invalid_feed("invalid release version")
+    let order = next.value.cmp_precedence(current.marketing.value)
+    if order == .Less || b.sequence < current.number.value { fail invalid_feed("downgrade") }
+    if b.sequence == current.number.value {
+        if order != .Equal { fail invalid_feed("reused build") }
+        return .None
+    }
     let asset = rune_asset(feed, config, offer)?
     let release = Release { version: b.version.clone(), assets: [move asset] }
     let plan = make_plan(config, move release, 0, .None)?
-    .Some(SandboxUpdate { manifest: move raw, plan: move plan, build: b.clone() })
+    let expected = BundleVersion { marketing: next, number: BuildNumber { value: b.sequence } }
+    .Some(SandboxUpdate { manifest: move raw, plan: move plan, build: b.clone(), digest: offer.digest, expected })
 }
 
 /// Check without touching the installation directory or creating a lock in the sandbox.
 pub fn SandboxPolicy.check(policy: SandboxPolicy) -> Option<SandboxUpdate>
     needs { MacNative, Fetch, Progress } fails { ConfigError, FetchError, ReleaseError, TrustError } {
     let host = MacBundle.running("") ?? fail invalid_policy("missing macOS host")
-    if !valid_feed(policy.feed) { fail invalid_policy("invalid feed") }
+    let settings = validate_sandbox(policy, host)?
     Progress.report(.Checking)
     let response = Fetch.get(policy.feed, .Listing, FEED_LIMIT)?
-    let update = sandbox_offer(policy, host, move response.data)?
+    let update = sandbox_offer(move settings, move response.data)?
     if update is .Some(u) { Progress.report(.Available(u.version())) }
     else { Progress.report(.NoUpdate(false)) }
     move update
 }
 
-priv fn check_payload(build: Build, data: [u8]) fails { TrustError } {
-    if data.len != build.size || std.enc.hex_32(std.crypto.sha256(data)) != build.digest {
-        fail invalid_feed("wrong sandbox payload")
+priv struct AuthenticatedPayload {
+    priv update: SandboxUpdate
+    priv data: Vec<u8>
+}
+
+priv fn authenticate_payload(move update: SandboxUpdate, move data: Vec<u8>) -> AuthenticatedPayload fails { TrustError } {
+    verify_target(update.build, update.digest, update.plan.asset().name, data)?
+    AuthenticatedPayload { update: move update, data: move data }
+}
+
+priv fn stage_payload(payload: AuthenticatedPayload) -> Staged needs { std.sys.Fs }
+    fails { ReleaseError, InstallError, std.sys.IoError } {
+    unpack(payload.update.plan, payload.data)?
+}
+
+@derive(Copy, Eq)
+@repr(u64)
+pub enum HandoffStatus { Refused, Ready, Manual }
+
+// The XPC field is untrusted. Reject unknown values before interpreting it as a tag.
+priv fn handoff_status(raw: u64) -> HandoffStatus {
+    match raw {
+        1 => .Ready
+        2 => .Manual
+        _ => .Refused
     }
 }
 
@@ -119,18 +176,20 @@ pub fn SandboxUpdate.install_and_relaunch(move update: SandboxUpdate) -> Handoff
     let limit = std.NonZeroU64.check(update.build.size) ?? fail invalid_feed("empty payload")
     let data = download(update.plan.asset(), limit)?
     Progress.report(.Verifying)
-    check_payload(update.build, data)?
+    let payload = authenticate_payload(move update, move data)?
     Progress.report(.Staging)
-    match MacHandoff.send(update.manifest, data) {
-        1 => { Progress.report(.Installing); .Quit }
-        2 => .Manual(update.plan.asset().url.clone())
-        _ => fail invalid_feed("installer refused handoff")
+    match handoff_status(MacHandoff.send(payload.update.manifest, payload.data, READY_SECONDS, CONFIRM_SECONDS)) {
+        .Ready => { Progress.report(.Installing); .Quit }
+        .Manual => .Manual(payload.update.plan.asset().url.clone())
+        .Refused => fail invalid_feed("installer refused handoff")
     }
 }
 
 @derive(std.Json)
 pub struct SandboxCandidate {
     pub app: MacBundle
+    pub architecture: bool
+    pub per_arch_minimum: bool
     pub minimum: str
     pub major: u64
     pub minor: u64
@@ -141,77 +200,106 @@ pub struct SandboxCandidate {
 @derive(Copy)
 pub enum SandboxLaunch { Accepted, Refused, Unknown }
 
+pub struct HostEvidence {
+    pub app: MacBundle
+    pub policy: SandboxPolicy
+    pub writable: bool
+}
+
 /// Implemented only in the installer. No path or executable comes from IPC.
-pub service Installer {
+pub service BundleTrust {
+    fn host() -> HostEvidence
     fn inspect(path: str) -> Option<SandboxCandidate>
-    fn await_exit() -> bool
-    fn launch(original: bool) -> SandboxLaunch
 }
 
-priv fn matches_build(info: SandboxCandidate, host: MacBundle, b: Build) -> bool {
-    let candidate = info.app
-    !info.minimum.is_empty() && supports_os(info.minimum, info.major, info.minor, info.patch) &&
-        candidate.identifier == host.identifier && !host.identifier.is_empty() &&
-        decimal_build(candidate.build) == .Some(b.sequence) && marketing(candidate.version).is_some() &&
-        marketing(candidate.version) == marketing(b.version)
+pub service HostLifetime {
+    fn confirm(seconds: u64) -> bool
+    fn await_exit(seconds: u64) -> bool
 }
 
-priv layer SandboxInspector(move host: MacBundle, move build: Build): Inspector needs { Installer } {
+@derive(Copy)
+@repr(u64)
+pub enum LaunchTarget { Candidate, Original }
+
+pub service Relaunch {
+    fn launch(target: LaunchTarget, seconds: u64) -> SandboxLaunch
+}
+
+// Constructed from the authenticated XPC peer, independently of the update request.
+priv struct AuthenticatedHost {
+    priv path: str
+    priv identifier: str
+}
+
+priv fn matches_build(info: SandboxCandidate, identifier: str, expected: BundleVersion) -> bool {
+    let actual = bundle_version(info.app) ?? return false
+    info.architecture && !info.per_arch_minimum && !info.minimum.is_empty() &&
+        supports_os(info.minimum, info.major, info.minor, info.patch) &&
+        info.app.identifier == identifier && actual == expected
+}
+
+priv layer SandboxInspector(move host: AuthenticatedHost, move expected: BundleVersion): Inspector needs { BundleTrust } {
     fn inspect(path: str, destination: Destination) fails { Distrust } {
-        let next = Installer.inspect(path) ?? fail .Rejected("untrusted bundle")
-        if host.path != destination.path() || !matches_build(next, host, build) { fail .Rejected("unexpected candidate") }
-        if !Installer.await_exit() { fail .Rejected("host did not exit") }
-        let final_app = Installer.inspect(path) ?? fail .Rejected("changed bundle")
-        if !matches_build(final_app, host, build) { fail .Rejected("changed build") }
-    }
-}
-
-/// Installer entry. host and policy must come from the authenticated peer on disk.
-pub fn serve_sandbox(host: MacBundle, policy: SandboxPolicy, manifest: [u8], archive: [u8]) -> u64
-    needs { Installer, std.sys.Fs, Progress } {
-    if manifest.len > FEED_LIMIT { return 0 }
-    let offer = sandbox_offer(policy, host, copy_bytes(manifest)) ?? return 0
-    let update = offer ?? return 0
-    // XPC may back large data with shared pages. Hash the exact private copy we unpack.
-    if archive.len != update.build.size { return 0 }
-    let payload = copy_bytes(archive)
-    if (try check_payload(update.build, payload)).is_err() { return 0 }
-    if !can_replace(update.plan.destination) { return 2 }
-    let staged = unpack(update.plan, payload) ?? return 0
-    provide { SandboxInspector(host.clone(), update.build.clone()) } {
-        let prepared = prepare(guard_stage(move staged) ?? return 0) ?? return 0
-        swap_and_launch(move prepared) ?? return 0
-    }
-}
-
-// Hold the same directory lock through Launch Services acceptance. The exchanged
-// original remains private until launch succeeds. Never overwrite an unrelated backup.
-priv fn swap_and_launch(move prepared: Prepared) -> u64 needs { Installer, std.sys.Fs } fails { std.sys.IoError } {
-    let Prepared { lock, owned, seal, dir, root, version: _, recovery: _ } = move prepared
-    defer unlock(move lock)
-    let path = lock.target.path
-    if owned.before.is_empty() { discard_owned(dir, owned); return 0 }
-    let retained = false
-    defer if !retained { discard_owned(dir, owned) }
-    validate_stage(owned, path, dir, root, seal)?
-    std.sys.Fs.exchange(root, path)?
-    sync_parent(path)
-    retained = true
-    let outcome = Installer.launch(false)
-    if outcome is .Unknown { return 0 }
-    if identity(parent_of(path))? != owned.parent || identity(dir)? != owned.dir ||
-        identity("$dir/candidate")? != owned.candidate || identity(path)? != owned.root ||
-        identity(root)? != owned.before { return 0 }
-    if outcome is .Refused {
-        if exchanged(root, path) {
-            retained = false
-            sync_parent(path)
-            let _ = Installer.launch(true)
+        let next = BundleTrust.inspect(path) ?? fail .Rejected("untrusted bundle")
+        if host.path != destination.path() || !matches_build(next, host.identifier, expected) {
+            fail .Rejected("unexpected candidate")
         }
-        return 0
     }
-    retained = false
-    1
+}
+
+/// Internal diagnoses stay in the service. Only the manual fallback and readiness
+/// to quit are distinguished from refusal on the wire.
+@derive(Copy, Eq, Show)
+pub enum HandoffError {
+    InvalidPolicy, InvalidPublisher, NoUpgrade, InvalidArchive, Unwritable,
+    StageFailed, LockFailed, IncompatibleBundle, StaleInstallation,
+    Unacknowledged, HostTimeout, ExchangeFailed, LaunchRefused, LaunchUncertain,
+    RestoreFailed, RestartFailed
+}
+
+priv fn receive_payload(host: MacBundle, policy: SandboxPolicy, manifest: [u8], archive: [u8])
+    -> AuthenticatedPayload fails { HandoffError } {
+    if manifest.len > FEED_LIMIT { fail .InvalidPublisher }
+    let settings = validate_sandbox(policy, host) ?? fail .InvalidPolicy
+    let offer = sandbox_offer(move settings, copy_bytes(manifest)) catch {
+        ConfigError.InvalidConfig { .. } => fail .InvalidPolicy
+        TrustError.Untrusted { .. } => fail .InvalidPublisher
+        _ => fail .InvalidArchive
+    }
+    let update = offer ?? fail .NoUpgrade
+    // XPC may back large data with shared pages. Hash the exact private copy we unpack.
+    if archive.len != update.build.size { fail .InvalidArchive }
+    authenticate_payload(move update, copy_bytes(archive)) ?? fail .InvalidArchive
+}
+
+priv fn prepare_payload(host: AuthenticatedHost, payload: AuthenticatedPayload) -> Prepared
+    needs { BundleTrust, std.sys.Fs, Progress } fails { HandoffError } {
+    if !can_replace(payload.update.plan.destination) { fail .Unwritable }
+    let staged = stage_payload(payload) catch {
+        std.sys.IoError { .. } => fail .StageFailed
+        InstallError.Io { .. } | InstallError.NoBackup { .. } | InstallError.WrongKind { .. } => fail .StageFailed
+        _ => fail .InvalidArchive
+    }
+    let locked = guard_stage(move staged) ?? fail .LockFailed
+    provide { SandboxInspector(host.clone(), payload.update.expected.clone()) } {
+        prepare(move locked) catch {
+            TrustError.Untrusted { .. } => fail .IncompatibleBundle
+            _ => fail .StageFailed
+        }
+    }
+}
+
+/// The request can only supply bytes. BundleTrust supplies the signed host and policy.
+pub fn serve_sandbox(manifest: [u8], archive: [u8])
+    needs { BundleTrust, HostLifetime, Relaunch, std.sys.Fs, Progress } fails { HandoffError } {
+    let HostEvidence { app, policy, writable } = BundleTrust.host()
+    let payload = receive_payload(app, policy, manifest, archive)?
+    if !writable { fail .Unwritable }
+    let host = AuthenticatedHost { path: app.path.clone(), identifier: app.identifier.clone() }
+    let prepared = prepare_payload(host, payload)?
+    let exited = wait_for_host(move prepared)?
+    let swapped = exchange_bundle(move exited, host, payload.update.expected)?
+    settle_bundle(move swapped)?
 }
 
 priv fn copy_bytes(bytes: [u8]) -> Vec<u8> {

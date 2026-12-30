@@ -74,7 +74,8 @@ uint64_t su_policy(uint8_t *out, size_t capacity) {
     }
 }
 
-uint64_t su_handoff(const uint8_t *manifest, size_t length, const uint8_t *archive, size_t size) {
+uint64_t su_handoff(const uint8_t *manifest, size_t length, const uint8_t *archive, size_t size,
+                    uint64_t readySeconds, uint64_t confirmSeconds) {
     @autoreleasepool {
         NSString *name = [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:@".installer"];
         NSString *rule = peerRule(name);
@@ -93,13 +94,13 @@ uint64_t su_handoff(const uint8_t *manifest, size_t length, const uint8_t *archi
                 response = reply;
             dispatch_semaphore_signal(done);
         });
-        long timeout = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC));
+        long timeout = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, readySeconds * NSEC_PER_SEC));
         uint64_t status = !timeout && response ? xpc_dictionary_get_uint64(response, "status") : 0;
         if (status == 1) {
             xpc_object_t ack = xpc_dictionary_create_reply(response);
             // A suspended host may resume after the helper has discarded the stage.
             double remaining = xpc_dictionary_get_double(response, "expires") - NSProcessInfo.processInfo.systemUptime;
-            if (!ack || !(remaining > 0 && remaining <= 5)) {
+            if (!ack || !(remaining > 0 && remaining <= confirmSeconds)) {
                 xpc_connection_cancel(service);
                 return 0;
             }

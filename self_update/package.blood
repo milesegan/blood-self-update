@@ -9,6 +9,7 @@ Package {
             frameworks: ["Foundation", "Security"]
         }
     }
+    test_deps: [Dep { name: "verify", source: .Blood }]
     deps: [
         Dep { name: "semver", source: .Blood }
         Dep { name: "xml", source: .Blood }

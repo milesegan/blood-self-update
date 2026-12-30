@@ -109,6 +109,37 @@ Rune key. Ensure only one updater owns a given installation at a time. Validate
 the archive layout before enabling Rune. No Spry or Plastaq pipeline changes
 are part of this checkout.
 
+## Installer implementation
+
+Rebuild both static libraries and regenerate the headers when changing the
+bridge. The host sends only manifest and archive bytes. The installer creates
+an opaque `Session` for one synchronous Blood call. It passes the handle to
+the native operations explicitly. The pointer never goes over XPC, and the
+asynchronous reply and launch callbacks never capture it.
+
+Blood separates authority by phase.
+
+| Service | Responsibility |
+| --- | --- |
+| `BundleTrust` | Supply authenticated host evidence and inspect signed candidates |
+| `HostLifetime` | Obtain acknowledgment and wait for process exit |
+| `Relaunch` | Request launch of the authenticated original or candidate |
+| `Progress` | Observe work without influencing trust decisions |
+| `Fetch` | Download on the host only |
+
+The native bridge reports platform evidence. Blood compares the normalized
+marketing version, numeric build, architecture and minimum OS, and supplies
+all four deadlines. A private validated policy precedes offer selection.
+Only a payload verified against the selected Rune digest can enter the
+sandbox staging function. The ordinary download path shares that check.
+
+The [transaction](../self_update/sandbox_transaction.blood) moves the lock from
+`Prepared` to `HostExited` to `Exchanged`. A failure before exchange discards
+the candidate. After exchange each structured path consumes the transaction
+by finalizing, restoring or preserving the two copies. The installer logs
+only an error category. The host protocol exposes readiness, manual fallback
+or refusal. Failures after the ready reply cannot be delivered to the old host.
+
 ## Boundaries and recovery
 
 Both XPC endpoints impose Developer ID, team and signing identifier requirements
@@ -122,16 +153,17 @@ byte buffers. No caller-supplied destination, launch options or executable are a
 The helper authenticates the manifest again, verifies a private copy of the archive
 and uses Blood's bounded bundle extractor and directory lock. It checks nested
 code, all architectures, the running CPU, bundle identity, minimum OS and exact
-release/build binding before replying and again after exit. A process activity
-prevents idle termination across the reply. A kernel exit watch registered before
+release/build binding before replying and again after exit. An explicit XPC transaction
+covers work after sending the ready reply, including stage cleanup on disconnect. A kernel exit watch registered before
 authentication avoids polling a recycled PID. The helper requires an acknowledgment
 on the ready reply’s own XPC reply port. Without it the helper discards the stage
 even if the host exits. The worker waits for exit, rechecks
 the stage and exchanges directories atomically. Timeouts before exchange discard
 the candidate. On explicit Launch Services failure it tries to exchange back and
-reopen the original. If launch completion times out or reports a different bundle path,
-the new signed app stays in place because it may already be running. The private stage retains the original in that
-case. A confirmed launch removes the stage after rechecking both bundle identities.
+reopen the original. If either launch times out or reports a different bundle
+path, the installer leaves both copies in place. Before rollback the new app
+is live. After rollback the original is live. The installer rechecks both
+bundle identities after each launch request before removing the stage.
 There is no persistent rollback backup after success.
 
 Recovery ends after the launch request. A hard kill can leave private scratch
@@ -144,11 +176,23 @@ able to rewrite the installation directory is outside the trust model.
 
 Tested locally on Apple silicon using real Developer ID signatures, a sandboxed
 host and an embedded XPC service. The signed tests covered a damaged app seal
-inside an authenticated payload, a read-only parent, an unacknowledged handoff, a cancelled quit with stage
-cleanup, and a successful 10 → 11 exchange, relaunch and draft restoration.
+inside an authenticated payload, a read-only parent, three consecutive abandoned handoffs,
+a cancelled quit with stage cleanup, and a successful 10 → 11 exchange, relaunch and draft restoration.
 Offline Blood tests cover malformed feeds and builds, stale and changed candidates,
 payload tampering, exit timeout, simulated launch rejection with rollback and
 retention of both versions when launch completion is unknown.
+
+The [finite model](../self_update/sandbox_model_tests.blood) explores interleavings
+of two attempts against one original. It shares the production settlement rule.
+The safety checks cover exclusive replacement, acknowledgment before exchange,
+preservation on uncertain outcomes and lock release. Liveness assumes each
+attempt gets a turn, including timeouts. A deliberately faulty model that
+skips confirmation must fail verification. These checks model exchange as
+atomic and do not prove the behavior of XPC or the filesystem.
+
+Separate offline tests exit a child process immediately before and after a
+real directory exchange and check both trees and the lock from the parent.
+These tests use temporary directories and fake platform services.
 
 Still validate timestamped and notarized distribution on clean supported Macs,
 Gatekeeper quarantine and translocation, App Management permissions, real

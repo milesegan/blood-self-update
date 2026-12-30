@@ -1,0 +1,158 @@
+namespace self_update
+
+// Two attempts start against the same installed identity. Each action below
+// represents one observable boundary, including a single atomic exchange.
+@derive(Copy, Eq, Hash)
+priv enum Phase { Checking, Staging, Ready, Confirmed, Exited, Swapped, Restored, Done }
+
+@derive(Copy, Eq, Hash)
+priv struct Attempt {
+    phase: Phase = .Checking
+    authenticated: bool = false
+    acknowledged: bool = false
+    exited: bool = false
+    changed: bool = false
+    locked: bool = false
+    replaced: bool = false
+    retained: bool = false
+    uncertain: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Pair { first: Attempt = Attempt {}, second: Attempt = Attempt {} }
+
+@derive(Copy, Eq)
+priv enum Action {
+    Authenticate, Reject, Inspect, Change, Acknowledge, Timeout, Exit, Exchange,
+    Accept, Refuse, LoseReply, RollbackFails, Crash, LateReply
+}
+
+@derive(Copy)
+priv struct Turn { second: bool, action: Action }
+@derive(Copy)
+priv struct Protocol { skip_confirmation: bool = false }
+
+priv fn choices(a: Attempt) -> Vec<Action> {
+    let steps: Vec<Action> = match a.phase {
+        .Checking => [.Authenticate, .Reject]
+        .Staging => [.Inspect, .Reject]
+        .Ready => [.Acknowledge, .Timeout, .Exit]
+        .Confirmed => [.Exit, .Timeout]
+        .Exited => [.Exchange, .Reject]
+        .Swapped => [.Accept, .Refuse, .LoseReply, .RollbackFails]
+        .Restored => [.Accept, .Refuse, .LoseReply]
+        .Done => [.LateReply]
+    }
+    if !a.changed && a.locked { steps.push(.Change) }
+    if a.phase != .Done { steps.push(.Crash) }
+    steps
+}
+
+priv fn advance(mut a: Attempt, other: Attempt, action: Action) {
+    match action {
+        .Authenticate => { a.authenticated = true; a.phase = .Staging; return }
+        .Inspect => if !other.locked && !other.replaced {
+            a.locked = true
+            a.phase = .Ready
+            return
+        }
+        .Change => { a.changed = true; return }
+        .Acknowledge => { a.acknowledged = true; a.phase = .Confirmed; return }
+        .Exit => {
+            a.exited = true
+            if a.acknowledged { a.phase = .Exited; return }
+        }
+        .Exchange => if !a.changed {
+            a.replaced = true
+            a.retained = true
+            a.phase = .Swapped
+            return
+        }
+        .Accept | .Refuse | .LoseReply | .RollbackFails => {
+            if a.phase == .Restored {
+                a.uncertain = action == .LoseReply || a.changed
+                if !a.uncertain { a.retained = false }
+                a.phase = .Done
+                a.locked = false
+                return
+            }
+            let outcome: SandboxLaunch = match action {
+                .Accept => .Accepted
+                .LoseReply => .Unknown
+                _ => .Refused
+            }
+            a.uncertain = action == .LoseReply || a.changed || action == .RollbackFails
+            match settlement(outcome, !a.changed) {
+                .Finalize => a.retained = false
+                .Restore => if action != .RollbackFails {
+                    a.replaced = false
+                    a.phase = .Restored
+                    return
+                }
+                .Preserve => ()
+            }
+        }
+        .Crash => a.uncertain = a.phase == .Swapped || a.phase == .Restored
+        .Reject | .Timeout | .LateReply => ()
+    }
+    a.phase = .Done
+    a.locked = false
+}
+
+impl verify.Model<Pair, Turn> for Protocol {
+    fn init(_m: Self, mut out: Vec<Pair>) { out.push(Pair {}) }
+    fn actions(_m: Self, s: Pair, mut out: Vec<Turn>) {
+        for second in [false, true] {
+            let a = if second { s.second } else { s.first }
+            for action in choices(a) { out.push(Turn { second, action }) }
+        }
+    }
+    fn step(m: Self, s: Pair, t: Turn) -> Option<Pair> {
+        let next = s
+        if t.second { advance(mut next.second, s.first, t.action) }
+        else { advance(mut next.first, s.second, t.action) }
+        // Mutation check for the former bug where a host exit counted as consent.
+        if m.skip_confirmation && t.action == .Exit && s.first.phase == .Ready && !t.second {
+            next.first.phase = .Exited
+            next.first.locked = true
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: Pair, mut broken: Vec<verify.FailureId>) {
+        if (s.first.locked && s.second.locked) || (s.first.replaced && s.second.replaced) {
+            broken.push(verify.FailureId.invariant("exclusive writer", .Custom("overlap")))
+        }
+        for a in [s.first, s.second] {
+            if a.replaced && !(a.authenticated && a.acknowledged && a.exited) {
+                broken.push(verify.FailureId.invariant("authorized exchange", .Custom("premature")))
+            }
+            if a.uncertain && !a.retained {
+                broken.push(verify.FailureId.invariant("preserve both copies", .Custom("lost version")))
+            }
+            if a.locked && a.phase == .Done {
+                broken.push(verify.FailureId.invariant("release lock", .Custom("leak")))
+            }
+        }
+    }
+}
+
+// A late reply can stutter forever. Assume each unfinished attempt eventually
+// gets a turn, including the timeout or process-death path.
+impl verify.Temporal<Pair, Turn, bool, bool> for Protocol {
+    fn holds(_m: Self, _p: bool, s: Pair) -> bool { s.first.phase == .Done && s.second.phase == .Done }
+    fn law(_m: Self, t: Turn) -> Option<bool> { .Some(t.second) }
+    fn law_bit(_m: Self, second: bool) -> u8 { if second { 1 } else { 0 } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<bool>>, mut fair: Vec<verify.Fairness<bool>>) {
+        props.push(.AlwaysEventually(true))
+        for second in [false, true] { fair.push(.Weak(second)) }
+    }
+}
+
+test "two sandbox installers preserve ownership and eventually settle" {
+    let spec = verify.spec<Protocol, Pair, Turn>(Protocol {})
+    let space = spec.explore(.{ name: "sandbox", deadlock: true })
+    assert space.is_exhausted()
+    spec.liveness(space, .{ name: "sandbox" })
+    let mutant = verify.spec<Protocol, Pair, Turn>(Protocol { skip_confirmation: true })
+    mutant.try_explore(.{ name: "missing acknowledgment" }).verdict.assert_violated()
+}

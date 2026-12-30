@@ -25,10 +25,7 @@ pub fn Plan.download(move plan: Plan) -> Verified needs { Fetch, Verifier, Progr
     let data = download(plan.asset(), limit)?
     Progress.report(.Verifying)
     if plan.seal is .Some(s) {
-        if data.len() != s.build.size { fail invalid_feed("wrong payload size") }
-        if std.crypto.sha256(data) != s.digest.bytes {
-            fail .Untrusted { asset: s.name.clone(), why: .Mismatch }
-        }
+        verify_target(s.build, s.digest, s.name, data)?
     }
     Verifier.verify(plan.release(), plan.asset(), data)?
     Verified { plan: move plan, data: move data }
@@ -47,4 +44,11 @@ pub fn update(config: Config) -> Option<Installed> needs { Fetch, Verifier, std.
     let found = check(config)?
     let .Some(plan) = found.update else { return .None }
     .Some(plan.download()?.install()?)
+}
+
+// Shared by sealed plans and the sandbox protocol. The digest was decoded
+// while authenticating the signed Rune target.
+priv fn verify_target(build: Build, digest: Sha256Digest, name: str, data: [u8]) fails { TrustError } {
+    if data.len != build.size { fail invalid_feed("wrong payload size") }
+    if std.crypto.sha256(data) != digest.bytes { fail .Untrusted { asset: name.clone(), why: .Mismatch } }
 }

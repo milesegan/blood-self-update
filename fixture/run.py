@@ -82,25 +82,26 @@ try:
     denied = subprocess.run([program], capture_output=True, timeout=150)
     assert denied.returncode == 7, denied.stderr
     assert b"Download https://fixture.invalid/Demo-0.7.0.tar.gz" in denied.stderr
-    assert list(app.parent.iterdir()) == [app]
+    assert list(app.parent.iterdir()) == [app], list(app.parent.iterdir())
     assert plistlib.loads((app / "Contents/Info.plist").read_bytes())["CFBundleVersion"] == "10"
     print("Read-only parent returned manual download and preserved build 10")
 finally:
     app.parent.chmod(0o755)
-abandoned = subprocess.run([program], capture_output=True, timeout=150,
-                           env=dict(os.environ, BLOOD_FIXTURE_ABANDON="1"))
-assert abandoned.returncode == 9, abandoned.stderr
-for _ in range(100):
-    if list(app.parent.iterdir()) == [app]:
-        break
-    time.sleep(0.1)
-assert list(app.parent.iterdir()) == [app]
-assert plistlib.loads((app / "Contents/Info.plist").read_bytes())["CFBundleVersion"] == "10"
-print("Unacknowledged handoff preserved build 10 and cleaned the stage")
+for _attempt in range(3):
+    abandoned = subprocess.run([program], capture_output=True, timeout=150,
+                               env=dict(os.environ, BLOOD_FIXTURE_ABANDON="1"))
+    assert abandoned.returncode == 9, abandoned.stderr
+    for _ in range(100):
+        if list(app.parent.iterdir()) == [app]:
+            break
+        time.sleep(0.1)
+    assert list(app.parent.iterdir()) == [app], list(app.parent.iterdir())
+    assert plistlib.loads((app / "Contents/Info.plist").read_bytes())["CFBundleVersion"] == "10"
+print("Three unacknowledged handoffs preserved build 10 and cleaned the stage")
 cancelled = subprocess.run([program], capture_output=True, timeout=170,
                            env=dict(os.environ, BLOOD_FIXTURE_CANCEL="1"))
 assert cancelled.returncode == 8, cancelled.stderr
-assert list(app.parent.iterdir()) == [app]
+assert list(app.parent.iterdir()) == [app], list(app.parent.iterdir())
 assert plistlib.loads((app / "Contents/Info.plist").read_bytes())["CFBundleVersion"] == "10"
 print("Cancelled quit preserved build 10 and cleaned the stage")
 result = subprocess.run([program], stdout=subprocess.PIPE, timeout=150)
@@ -120,5 +121,5 @@ for _ in range(100):
 assert plistlib.loads((app / "Contents/Info.plist").read_bytes())["CFBundleVersion"] == "11"
 subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
 assert not state.with_suffix(".restored").exists()
-assert list(app.parent.iterdir()) == [app]
+assert list(app.parent.iterdir()) == [app], list(app.parent.iterdir())
 print("Build 11 relaunched with draft 42")

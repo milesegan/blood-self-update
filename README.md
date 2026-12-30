@@ -52,6 +52,14 @@ Display `offer.version()` and `offer.number()` before asking to install.
 The handoff reports readiness to quit. It cannot report successful installation
 to a process that has already exited.
 
+Rebuild the host and helper together when updating from the earlier preview.
+The native handoff signature now includes deadlines and the generated installer
+header uses an opaque session pointer. The application-facing methods below and
+the 0.4.0 APIs are unchanged. No additional host capabilities are required.
+The helper provides `BundleTrust`, `HostLifetime` and `Relaunch` to
+`serve_sandbox(manifest, archive)`. Typed `HandoffError` values stay local to
+the helper. The `verify` package is a test-only dependency.
+
 ```blood
 namespace demo.sandbox
 

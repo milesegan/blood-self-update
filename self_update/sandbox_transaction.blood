@@ -1,0 +1,114 @@
+namespace self_update
+
+// Each phase owns the lock. Before exchange, unwinding discards the candidate.
+// After exchange the same path contains the original and must be settled explicitly.
+priv linear struct HostExited { priv prepared: Prepared }
+
+priv linear struct Exchanged {
+    priv lock: InstallLock
+    priv owned: StageIdentity
+    priv dir: str
+    priv original: str
+}
+
+priv fn abort_prepared(move p: Prepared) needs { std.sys.Fs } {
+    let Prepared { lock, owned, dir, root: _, seal: _, version: _, recovery: _ } = move p
+    discard_owned(dir, owned)
+    unlock(move lock)
+}
+
+priv fn wait_for_host(move p: Prepared) -> HostExited
+    needs { HostLifetime, std.sys.Fs } fails { HandoffError } {
+    errdefer abort_prepared(move p)
+    if p.owned.before.is_empty() { fail .StaleInstallation }
+    if !HostLifetime.confirm(CONFIRM_SECONDS) { fail .Unacknowledged }
+    if !HostLifetime.await_exit(EXIT_SECONDS) { fail .HostTimeout }
+    HostExited { prepared: move p }
+}
+
+// Only failures before the exchange can restart the original in place.
+// Keep the lock until that request has been made.
+priv fn restart_original() needs { Relaunch } {
+    let _ = Relaunch.launch(.Original, LAUNCH_SECONDS)
+}
+
+priv fn exchange_bundle(move exited: HostExited, host: AuthenticatedHost, expected: BundleVersion) -> Exchanged
+    needs { std.sys.Fs, BundleTrust, Relaunch } fails { HandoffError } {
+    let HostExited { prepared } = move exited
+    let Prepared { lock, owned, seal, dir, root, version: _, recovery: _ } = move prepared
+    errdefer unlock(move lock)
+    errdefer restart_original()
+    errdefer discard_owned(dir, owned)
+    let path = lock.target.path
+    let final_app = BundleTrust.inspect(root) ?? fail .StaleInstallation
+    if !matches_build(final_app, host.identifier, expected) { fail .StaleInstallation }
+    validate_stage(owned, path, dir, root, seal) ?? fail .StaleInstallation
+    std.sys.Fs.exchange(root, path) ?? fail .ExchangeFailed
+    sync_parent(path)
+    Exchanged { lock: move lock, owned: owned, dir: dir, original: root }
+}
+
+priv fn intact(x: Exchanged) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = x.lock.target.path
+    identity(parent_of(path))? == x.owned.parent && identity(x.dir)? == x.owned.dir &&
+        identity("${x.dir}/candidate")? == x.owned.candidate && identity(path)? == x.owned.root &&
+        identity(x.original)? == x.owned.before
+}
+
+priv fn preserve_bundle(move x: Exchanged) needs { std.sys.Fs } {
+    let Exchanged { lock, owned: _, dir: _, original: _ } = move x
+    unlock(move lock)
+}
+
+priv fn finalize_bundle(move x: Exchanged) needs { std.sys.Fs } {
+    let Exchanged { lock, owned, dir, original: _ } = move x
+    discard_owned(dir, owned)
+    unlock(move lock)
+}
+
+priv fn restore_bundle(move x: Exchanged) needs { std.sys.Fs, Relaunch } fails { HandoffError } {
+    if !exchanged(x.original, x.lock.target.path) {
+        preserve_bundle(move x)
+        fail .RestoreFailed
+    }
+    sync_parent(x.lock.target.path)
+    // Exchange put both names back in their pre-install positions. Check
+    // ownership again after the asynchronous launch before deleting anything.
+    let original = Relaunch.launch(.Original, LAUNCH_SECONDS)
+    if (try validate_stage(x.owned, x.lock.target.path, x.dir, x.original, .None)).is_err() {
+        preserve_bundle(move x)
+        fail .StaleInstallation
+    }
+    if original is .Unknown {
+        preserve_bundle(move x)
+        fail .LaunchUncertain
+    }
+    finalize_bundle(move x)
+    if !(original is .Accepted) { fail .RestartFailed }
+}
+
+@derive(Copy, Eq)
+priv enum Settlement { Preserve, Restore, Finalize }
+
+priv fn settlement(outcome: SandboxLaunch, unchanged: bool) -> Settlement {
+    if !unchanged { return .Preserve }
+    match outcome {
+        .Accepted => .Finalize
+        .Refused => .Restore
+        .Unknown => .Preserve
+    }
+}
+
+priv fn settle_bundle(move x: Exchanged) needs { Relaunch, std.sys.Fs } fails { HandoffError } {
+    let outcome = Relaunch.launch(.Candidate, LAUNCH_SECONDS)
+    let unchanged = intact(x) ?? false
+    match settlement(outcome, unchanged) {
+        .Finalize => finalize_bundle(move x)
+        .Restore => { restore_bundle(move x)?; fail .LaunchRefused }
+        .Preserve => {
+            preserve_bundle(move x)
+            if !unchanged { fail .StaleInstallation }
+            fail .LaunchUncertain
+        }
+    }
+}
