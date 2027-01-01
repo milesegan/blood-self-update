@@ -12,7 +12,7 @@ they finish. Run updates in a background task if your program has a UI.
 Progress is silent by default.
 
 HTTP and TLS come from Blood's own packages, so no external HTTP program is needed. Built with
-Blood 0.0.28. The release discovery and single-file installation started as a port of the Rust
+Blood 0.0.30. The release discovery and single-file installation started as a port of the Rust
 crate [self_update 1.4.0](https://docs.rs/self_update/1.4.0/self_update/).
 
 **Blood's TLS and cryptography are pre-alpha and unaudited, and so is the signature check here.
@@ -25,7 +25,7 @@ Dep {
     name: "self_update"
     source: .Git {
         url: "https://github.com/milesegan/blood-self-update.git"
-        tag: "v0.5.0"
+        tag: "v0.5.1"
         path: "self_update"
     }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -416,7 +416,7 @@ Dep {
     name: "self_update.terminal"
     source: .Git {
         url: "https://github.com/milesegan/blood-self-update.git"
-        tag: "v0.5.0"
+        tag: "v0.5.1"
         path: "terminal"
     }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

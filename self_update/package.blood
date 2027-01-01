@@ -1,6 +1,6 @@
 Package {
     name: "self_update"
-    version: "0.5.0"
+    version: "0.5.1"
     ffi: Ffi {
         symbols: ["su_handoff", "su_policy", "su_running_bundle", "su_installed_bundle", "su_signed_bundle"]
         macos: Link {

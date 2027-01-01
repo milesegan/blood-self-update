@@ -1,4 +1,4 @@
-# Sandboxed macOS updates in 0.5.0
+# Sandboxed macOS updates in 0.5.1
 
 This preview targets directly distributed, user-owned Developer ID apps on macOS 15+
 on Apple silicon. The host keeps App Sandbox. A separately signed, unsandboxed XPC
@@ -9,7 +9,7 @@ Keep application data outside the app bundle.
 
 ## Run the offline example
 
-Use Blood 0.0.28 with its locked dependencies already cached, Xcode, Python 3,
+Use Blood 0.0.30 with its locked dependencies already cached, Xcode, Python 3,
 Node with Ed25519 support, an interactive macOS session and a local Developer ID
 Application identity. Run from this checkout.
 
